@@ -550,6 +550,12 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
+    // per-tensor scales: device copy, model tensor
+    std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales;
+
+    // the device memory is lent out (see lend()) until reset()
+    bool lent = false;
+
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t tail_rank, float tail_ratio, int32_t policy) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             tail_rank(std::max(tail_rank, 0)), tail_ratio(std::clamp(tail_ratio, 0.0f, 1.0f)), lfu(policy == 1) {
@@ -760,8 +766,6 @@ struct llama_moe_cache::impl {
         ctx_host  = init_ctx(n_tensors_host);
         ctx_views = init_ctx(2);
 
-        std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
-
         ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
 
@@ -852,31 +856,7 @@ struct llama_moe_cache::impl {
             ggml_backend_buffer_clear(buf_host.get(), 0xff); // the CPU maps are -1
             buf_host_size = ggml_backend_buffer_get_size(buf_host.get());
 
-            // zero and unfilled slots keep a unit input scale: activations are divided by it
-            for (group & g : groups) {
-                for (const auto & banks : g.scale_banks) {
-                    if (ggml_tensor * bank = banks[LLAMA_MOE_CACHE_SCALE_INPUT]) {
-                        const std::vector<float> ones(ggml_nelements(bank), 1.0f);
-                        ggml_backend_tensor_set(bank, ones.data(), 0, ggml_nbytes(bank));
-                    }
-                }
-            }
-
-            for (const auto & [dst, src] : scalar_scales) {
-                float v;
-                ggml_backend_tensor_get(src, &v, 0, sizeof(v));
-                ggml_backend_tensor_set(dst, &v, 0, sizeof(v));
-            }
-
-            for (group & g : groups) {
-                for (int32_t il : g.layers) {
-                    if (layers[il].slot_map != nullptr) {
-                        int32_t * slots = (int32_t *) layers[il].slot_map->data;
-                        std::fill(slots, slots + layers[il].slot_map->ne[1], g.lru.empty);
-                        g.lru.slot_map[il] = slots;
-                    }
-                }
-            }
+            init_contents();
         }
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
@@ -1002,6 +982,69 @@ struct llama_moe_cache::impl {
         return it != bindings.end() ? it->second.cached : nullptr;
     }
 
+    // the contents of a new cache: the device buffers zeroed except for the scales, all slot maps empty
+    void init_contents() {
+        // zero and unfilled slots keep a unit input scale: activations are divided by it
+        for (group & g : groups) {
+            for (const auto & banks : g.scale_banks) {
+                if (ggml_tensor * bank = banks[LLAMA_MOE_CACHE_SCALE_INPUT]) {
+                    const std::vector<float> ones(ggml_nelements(bank), 1.0f);
+                    ggml_backend_tensor_set(bank, ones.data(), 0, ggml_nbytes(bank));
+                }
+            }
+        }
+
+        for (const auto & [dst, src] : scalar_scales) {
+            float v;
+            ggml_backend_tensor_get(src, &v, 0, sizeof(v));
+            ggml_backend_tensor_set(dst, &v, 0, sizeof(v));
+        }
+
+        empty_slot_maps();
+    }
+
+    // drops the cached experts and their use statistics from the slot maps and the replacement policy
+    void empty_slot_maps() {
+        for (group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            g.lru.init(layers.size(), g.ref[0]->ne[2], g.n_slots, lfu);
+            for (int32_t il : g.layers) {
+                if (layers[il].slot_map != nullptr) {
+                    int32_t * slots = (int32_t *) layers[il].slot_map->data;
+                    std::fill(slots, slots + layers[il].slot_map->ne[1], g.lru.empty);
+                    g.lru.slot_map[il] = slots;
+                }
+            }
+        }
+    }
+
+    ggml_backend_buffer_t lend(ggml_backend_buffer_type_t buft, size_t size) {
+        for (device & d : devices) {
+            if (d.buf && d.buft == buft && !lent && size <= ggml_backend_buffer_get_size(d.buf.get())) {
+                // the slot maps are emptied now: no graph built while lent reads the banks
+                empty_slot_maps();
+                lent = true;
+                return d.buf.get();
+            }
+        }
+        return nullptr;
+    }
+
+    void reset() {
+        if (!lent) {
+            return;
+        }
+        for (device & d : devices) {
+            if (d.buf) {
+                ggml_backend_buffer_clear(d.buf.get(), 0);
+            }
+        }
+        init_contents();
+        lent = false;
+    }
+
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
         const auto it = bindings.find(w);
         return it != bindings.end() ? it->second.scales[kind] : nullptr;
@@ -1047,6 +1090,7 @@ struct llama_moe_cache::impl {
         if (it == layer_of.end()) {
             return false;
         }
+        GGML_ASSERT(!lent && "the MoE cache memory is lent out");
         const int64_t t0 = timing_on ? ggml_time_us() : 0;
         const int32_t il      = it->second.first;
         const bool    has_cpu = it->second.second;
@@ -1312,6 +1356,14 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
+}
+
+ggml_backend_buffer_t llama_moe_cache::lend(ggml_backend_buffer_type_t buft, size_t size) {
+    return pimpl->lend(buft, size);
+}
+
+void llama_moe_cache::reset() {
+    pimpl->reset();
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
