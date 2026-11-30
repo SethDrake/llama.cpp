@@ -1993,18 +1993,30 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
     const int64_t n_carry    = std::max<int64_t>(1, hparams.dsv4_hc_mult);
     const size_t  carry_size = ggml_row_size(GGML_TYPE_F32, hparams.n_embd*n_carry)*cparams.n_batch;
 
+    // the experts of a range go to the MoE cache memory if they fit in it: the cache is emptied for the batch,
+    // so the prefill needs no device memory of its own beyond the carry
+    bool in_cache = false;
+    if (moe_cache) {
+        in_cache = moe_cache->lend(buft, stage_size) != nullptr;
+        moe_cache->reset();
+    }
+
     lm.carry_buf.reset(ggml_backend_buft_alloc_buffer(buft, carry_size));
-    lm.stage_buf.reset(lm.carry_buf ? ggml_backend_buft_alloc_buffer(buft, stage_size) : nullptr);
-    if (!lm.carry_buf || !lm.stage_buf) {
+    lm.stage_buf.reset(lm.carry_buf && !in_cache ? ggml_backend_buft_alloc_buffer(buft, stage_size) : nullptr);
+    if (!lm.carry_buf || (!in_cache && !lm.stage_buf)) {
         LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB carry + %.2f MiB experts on %s for layer-major prefill, ignoring --layer-major "
                 "(reduce --moe-cache-mib or --layer-major)\n", __func__,
-                carry_size/1024.0/1024.0, stage_size/1024.0/1024.0, ggml_backend_dev_name(dev));
+                carry_size/1024.0/1024.0, in_cache ? 0.0 : stage_size/1024.0/1024.0, ggml_backend_dev_name(dev));
         lm.carry_buf.reset();
         lm.stage_buf.reset();
         return false;
     }
     ggml_backend_buffer_set_usage(lm.carry_buf.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
-    ggml_backend_buffer_set_usage(lm.stage_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (lm.stage_buf) {
+        ggml_backend_buffer_set_usage(lm.stage_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+    lm.stage_buft = buft;
+    lm.stage_size = stage_size;
 
     {
         ggml_init_params params = {
@@ -2018,8 +2030,9 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
         lm.stage_ctx.reset(ggml_init(params));
     }
 
-    LLAMA_LOG_INFO("%s: layer-major prefill: %d layers per range, %.2f MiB carry + %.2f MiB experts on %s\n", __func__,
-            n_range, carry_size/1024.0/1024.0, stage_size/1024.0/1024.0, ggml_backend_dev_name(dev));
+    LLAMA_LOG_INFO("%s: layer-major prefill: %d layers per range, %.2f MiB carry + %.2f MiB experts on %s, %s\n", __func__,
+            n_range, carry_size/1024.0/1024.0, stage_size/1024.0/1024.0, ggml_backend_dev_name(dev),
+            in_cache ? "experts in the MoE cache memory, the cache is emptied by each layer-major batch" : "experts in a buffer of their own");
 
     lm.off = false;
 
@@ -2030,7 +2043,7 @@ void llama_context::lm_stage(int32_t il_start, int32_t il_end) {
     // the previous range may still be computing from the staging buffer
     ggml_backend_sched_synchronize(sched.get());
 
-    ggml_backend_buffer_t      buf  = lm.stage_buf.get();
+    ggml_backend_buffer_t      buf  = lm.stage;
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
 
     const size_t align = ggml_backend_buft_get_alignment(buft);
@@ -2105,6 +2118,15 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
     const int64_t t_start_us = ggml_time_us();
     int64_t t_stage_us = 0;
 
+    if (lm.stage_buf) {
+        lm.stage = lm.stage_buf.get();
+    } else {
+        // lm_end() synchronizes and resets the cache once the last range is computed
+        lm.stage = moe_cache->lend(lm.stage_buft, lm.stage_size);
+        GGML_ASSERT(lm.stage != nullptr);
+        lm.stage_lent = true;
+    }
+
     for (int32_t il0 = 0; il0 < il_last; il0 += n_range) {
         const int64_t t_stage_start_us = ggml_time_us();
         lm_stage(il0, il0 + n_range);
@@ -2176,6 +2198,13 @@ void llama_context::lm_seq_rm_batch() {
 }
 
 void llama_context::lm_end() {
+    if (lm.stage_lent) {
+        // the staged experts are overwritten: the graphs that read them must be complete
+        ggml_backend_sched_synchronize(sched.get());
+        moe_cache->reset();
+        lm.stage_lent = false;
+    }
+    lm.stage    = nullptr;
     lm.il_start = 0;
     lm.il_end   = -1;
     lm.carry    = nullptr;
@@ -2186,10 +2215,14 @@ void llama_context::lm_expand_inputs(llm_graph_result * res) {
     ggml_context * ctx = res->get_ctx();
     ggml_cgraph  * gf  = res->get_gf();
 
-    // the scheduler assigns graph inputs to the CPU backend, expanding a tensor that is already in the graph does nothing
+    // a range graph may not use all inputs (e.g. the KQ mask in a range without attention layers), but they are still set,
+    // so they must be allocated: each input gets a view node, as ggml_gallocr_needs_realloc checks the sizes of node sources
+    // but not of unused leafs, which grow with n_kv from one ubatch to the next
+    // the new views are tensors of ctx too, but they have a view_src
     for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
         if ((t->flags & GGML_TENSOR_FLAG_INPUT) && t->view_src == nullptr && t->op == GGML_OP_NONE) {
-            ggml_build_forward_expand(gf, t);
+            // an empty input (e.g. no outputs in the ubatch) gets an empty view
+            ggml_build_forward_expand(gf, ggml_view_1d(ctx, t, std::min<int64_t>(1, ggml_nelements(t)), 0));
         }
     }
 }
@@ -2659,7 +2692,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ~lm_scope() { ctx->lm_end(); }
     } lm_guard { this };
 
-    if (!has_embd_row && !has_state_row && lm_prepare(n_tokens_all) && mctx->replay()) {
+    if (!has_embd_row && !has_state_row && lm_prepare(n_tokens_all) && (mctx->replay() || (LLAMA_LOG_WARN("%s: layer-major prefill: replay failed\n", __func__), false))) {
         const int ret = lm_run_ranges(mctx.get(), n_tokens_all, n_outputs_all);
         if (ret != 0) {
             return ret;

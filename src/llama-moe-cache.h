@@ -71,6 +71,14 @@ public:
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
+    // lends the device buffer of the cache on buft, e.g. to hold the experts of a layer-major prefill range,
+    // nullptr if the cache has no buffer of at least size bytes on buft or it is already lent
+    // the cache is emptied and must not be used until reset()
+    ggml_backend_buffer_t lend(ggml_backend_buffer_type_t buft, size_t size);
+
+    // restores an empty cache after lend(), the caller must have synchronized the backends that used the buffer
+    void reset();
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
 private:
