@@ -360,6 +360,7 @@ llama_context::llama_context(
     cparams.moe_cache_policy    = params.moe_cache_policy;
     cparams.moe_tail_ratio      = params.moe_tail_ratio;
     cparams.n_layer_major       = params.n_layer_major;
+    cparams.layer_major_min_tokens = params.layer_major_min_tokens;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -1926,7 +1927,8 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
 
     // the batch must span several ubatches, the layers several ranges,
     // and the experts must be dense enough that a layer reads most of them anyway
-    if (n_tokens_all <= cparams.n_ubatch || n_range >= n_layer ||
+    // (and the batch long enough to repay the upload of every layer's experts, about one ubatch of compute per range)
+    if (n_tokens_all <= cparams.n_ubatch || n_tokens_all < cparams.layer_major_min_tokens || n_range >= n_layer ||
             (int64_t) n_tokens_all * hparams.n_expert_used() < 2 * (int64_t) hparams.n_expert) {
         return false;
     }
@@ -4881,6 +4883,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_policy            =*/ 0,
         /*.moe_tail_ratio              =*/ 0.0f,
         /*.n_layer_major               =*/ 0,
+        /*.layer_major_min_tokens      =*/ 8192,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
