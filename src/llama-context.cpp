@@ -21,6 +21,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 //
@@ -2074,6 +2075,15 @@ void llama_context::lm_stage(int32_t il_start, int32_t il_end) {
     }
 }
 
+// pages the host experts of the layers [il_start, il_end) into memory
+static void llama_lm_page_in(const llama_model & model, int32_t il_start, int32_t il_end) {
+    for (int32_t il = il_start; il < il_end; ++il) {
+        for (const ggml_tensor * w : llama_lm_host_experts(model, il)) {
+            llama_page_in(w->data, ggml_nbytes(w));
+        }
+    }
+}
+
 void llama_context::lm_set_carry(int64_t token_offset, int64_t n_tokens) {
     const auto & hparams = model.hparams;
 
@@ -2117,6 +2127,29 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
 
     const int64_t t_start_us = ggml_time_us();
     int64_t t_stage_us = 0;
+    int64_t t_wait_us  = 0;
+
+    // while a range computes, a thread pages in the host experts of the next one, so that its staging copy
+    // does not read the disk (the model may not fit in RAM, and the pages of a range are evicted by the next pass)
+    std::thread prefetch;
+    struct prefetch_join {
+        std::thread & t;
+        ~prefetch_join() { if (t.joinable()) { t.join(); } }
+    } prefetch_guard { prefetch };
+
+    auto prefetch_start = [&](int32_t il_start) {
+        if (il_start < n_layer) {
+            const int32_t il_end = std::min(il_start + n_range, n_layer);
+            prefetch = std::thread([this, il_start, il_end]() { llama_lm_page_in(model, il_start, il_end); });
+        }
+    };
+    auto prefetch_wait = [&]() {
+        if (prefetch.joinable()) {
+            const int64_t t_wait_start_us = ggml_time_us();
+            prefetch.join();
+            t_wait_us += ggml_time_us() - t_wait_start_us;
+        }
+    };
 
     if (lm.stage_buf) {
         lm.stage = lm.stage_buf.get();
@@ -2128,9 +2161,13 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
     }
 
     for (int32_t il0 = 0; il0 < il_last; il0 += n_range) {
+        prefetch_wait();
+
         const int64_t t_stage_start_us = ggml_time_us();
         lm_stage(il0, il0 + n_range);
         t_stage_us += ggml_time_us() - t_stage_start_us;
+
+        prefetch_start(il0 + n_range);
 
         // the first range applies the ubatches, the others repeat the same memory state
         if (il0 > 0) {
@@ -2168,6 +2205,8 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
     }
 
     // the last range runs in the regular ubatch loop of decode(), which extracts the outputs
+    prefetch_wait();
+
     const int64_t t_stage_start_us = ggml_time_us();
     lm_stage(il_last, n_layer);
     t_stage_us += ggml_time_us() - t_stage_start_us;
@@ -2177,9 +2216,10 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
     lm.il_start = il_last;
     lm.il_end   = n_layer;
 
-    LLAMA_LOG_INFO("%s: %u tokens, %d of %d ranges before the last: %.1f ms, of which expert staging %.1f ms\n", __func__,
+    LLAMA_LOG_INFO("%s: %u tokens, %d of %d ranges before the last: %.1f ms, of which expert staging %.1f ms, "
+            "waiting for the page-in %.1f ms\n", __func__,
             n_tokens_all, il_last/n_range, (n_layer + n_range - 1)/n_range,
-            (ggml_time_us() - t_start_us)/1000.0, t_stage_us/1000.0);
+            (ggml_time_us() - t_start_us)/1000.0, t_stage_us/1000.0, t_wait_us/1000.0);
 
     return 0;
 }

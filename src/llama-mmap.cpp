@@ -1136,3 +1136,35 @@ void llama_prefetch(llama_memory_ranges mr) {
     GGML_UNUSED(mr);
 #endif
 }
+
+void llama_page_in(const void * addr, size_t size) {
+    if (addr == nullptr || size == 0) {
+        return;
+    }
+#if defined(_WIN32) && _WIN32_WINNT >= 0x602
+    // large concurrent reads instead of one fault per page cluster
+    static const auto pPrefetchVirtualMemory = (BOOL (WINAPI *) (HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG))
+        (void *) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
+    if (pPrefetchVirtualMemory) {
+        WIN32_MEMORY_RANGE_ENTRY entry;
+        entry.VirtualAddress = const_cast<void *>(addr);
+        entry.NumberOfBytes  = (SIZE_T) size;
+        pPrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
+    }
+#elif defined(_POSIX_MAPPED_FILES)
+    {
+        const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+        const uintptr_t beg = (uintptr_t) addr & ~(uintptr_t) (page - 1);
+        posix_madvise((void *) beg, (uintptr_t) addr + size - beg, POSIX_MADV_WILLNEED);
+    }
+#endif
+    // the prefetch is a hint: touching each page waits for the reads in flight and faults in the rest
+    const volatile char * p = (const volatile char *) addr;
+    char sum = 0;
+    for (size_t i = 0; i < size; i += 4096) {
+        sum ^= p[i];
+    }
+    sum ^= p[size - 1];
+    static volatile char sink;
+    sink = sum;
+}

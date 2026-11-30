@@ -65,6 +65,9 @@ private:
     std::unique_ptr<impl> pimpl;
 };
 
+// reads the pages of [addr, addr + size) into memory (a file mapping is paged in from the disk), blocking until they are resident
+void llama_page_in(const void * addr, size_t size);
+
 struct llama_mlock {
     llama_mlock();
     ~llama_mlock();
