@@ -398,8 +398,67 @@ struct server_slot {
         prompt.clear();
     }
 
+    // snapshot the state of the first n_tokens prompt tokens, the memory must hold just them
+    bool prefix_save(server_prefix_cache & prefix_cache, int32_t n_tokens) const {
+        const int64_t t_start = ggml_time_us();
+
+        server_prompt head;
+        head.tokens = prompt.tokens.clone();
+        head.tokens.keep_first(n_tokens);
+        head.lora = prompt.lora;
+
+        const size_t size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+
+        auto * cur = prefix_cache.alloc(head, size_tgt, size_dft);
+        if (cur == nullptr) {
+            return false;
+        }
+
+        const size_t n_tgt =           llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        if (n_tgt != size_tgt || n_dft != size_dft) {
+            SLT_ERR(*this, "%s", "prefix cache: failed to save the prefix state\n");
+            prefix_cache.states.pop_back();
+            return false;
+        }
+
+        SLT_INF(*this, "prefix cache: saved %d tokens, %.1f MiB in %.1f ms (%zu snapshots, %.1f MiB)\n",
+                n_tokens, (size_tgt + size_dft) / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
+                prefix_cache.states.size(), prefix_cache.size() / (1024.0 * 1024.0));
+
+        return true;
+    }
+
+    // replace the slot state with a snapshot
+    bool prefix_load(const server_prompt_cache_state & state) {
+        const int64_t t_start = ggml_time_us();
+
+        const auto & tgt = state.data.main;
+        const auto & dft = state.data.drft;
+
+        if (llama_state_seq_set_data_ext(ctx_tgt, tgt.data(), tgt.size(), id, LLAMA_STATE_SEQ_FLAGS_NONE) != tgt.size() ||
+                (!dft.empty() && (ctx_dft == nullptr || llama_state_seq_set_data_ext(ctx_dft, dft.data(), dft.size(), id, LLAMA_STATE_SEQ_FLAGS_NONE) != dft.size()))) {
+            SLT_WRN(*this, "%s", "prefix cache: failed to restore a snapshot\n");
+            prompt_clear();
+            return false;
+        }
+
+        prompt.tokens = state.prompt.tokens.clone();
+        prompt.checkpoints.clear();
+        prompt.lora = state.prompt.lora;
+
+        SLT_INF(*this, "prefix cache: restored %d tokens, %.1f MiB in %.1f ms\n",
+                state.prompt.n_tokens(), state.size() / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+
+        return true;
+    }
+
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
+
+    // snapshot the prefix of this many prompt tokens for the prefix cache, 0 = none
+    int32_t prefix_save_at = 0;
 
     // sampling
     json json_schema;
@@ -1133,6 +1192,9 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    // nullptr if disabled
+    std::unique_ptr<server_prefix_cache> prefix_cache;
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1634,6 +1696,13 @@ private:
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+
+        if (params_base.prefix_cache_mib > 0) {
+            SRV_INF("prefix cache is enabled, size limit: %d MiB, shortest prefix: %d tokens\n",
+                    params_base.prefix_cache_mib, params_base.prefix_min_tokens);
+
+            prefix_cache = std::make_unique<server_prefix_cache>(params_base.prefix_cache_mib, params_base.prefix_min_tokens);
+        }
 
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
@@ -4267,6 +4336,30 @@ private:
                                     }
                                 }
                             }
+
+                            slot.prefix_save_at = 0;
+
+                            // a prefix shared with another conversation: start from its snapshot when the slot keeps less,
+                            // and snapshot where this prompt branches off a past conversation
+                            const bool use_prefix_cache = prefix_cache &&
+                                slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                slot.task->params.cache_prompt && !slot.task->is_stateless() &&
+                                slot.task->n_tokens_shared == 0 && n_decision_first < 0 &&
+                                slot.alora_invocation_start <= 0 && !input_tokens.has_mtmd;
+
+                            if (use_prefix_cache) {
+                                const auto * pfx = prefix_cache->find(input_tokens, slot.lora);
+                                if (pfx != nullptr && pfx->prompt.n_tokens() > n_past) {
+                                    SLT_INF(slot, "prefix cache: the slot keeps %d tokens, a snapshot has %d\n", n_past, pfx->prompt.n_tokens());
+                                    n_past = slot.prefix_load(*pfx) ? pfx->prompt.n_tokens() : 0;
+                                }
+
+                                const int32_t n_branch = prefix_cache->observe(input_tokens);
+                                if (n_branch > n_past) {
+                                    SLT_INF(slot, "prefix cache: the prompt branches off a past conversation at %d tokens, the slot keeps %d\n", n_branch, n_past);
+                                    slot.prefix_save_at = n_branch;
+                                }
+                            }
                         }
 
                         // [TAG_PROMPT_LOGITS]
@@ -4461,6 +4554,11 @@ private:
                         }
                         slot.prompt.tokens.push_back(cur_tok);
 
+                        // the prefix snapshot is taken before the next batch, when the memory holds just the prefix
+                        if (slot.prefix_save_at > 0 && slot.prompt.n_tokens() == slot.prefix_save_at) {
+                            break;
+                        }
+
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
@@ -4502,6 +4600,14 @@ private:
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+
+                    // the current batch is not processed yet, so the memory holds just the prefix
+                    if (slot.prefix_save_at > 0 && n_tokens_start >= slot.prefix_save_at) {
+                        if (n_tokens_start == slot.prefix_save_at && !has_mtmd && prefix_cache) {
+                            slot.prefix_save(*prefix_cache, slot.prefix_save_at);
+                        }
+                        slot.prefix_save_at = 0;
+                    }
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
