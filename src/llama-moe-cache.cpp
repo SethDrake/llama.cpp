@@ -76,9 +76,13 @@ struct moe_cache_lru {
         if (lfu) {
             cnt.assign((size_t) n_layer*n_expert, 0);
             lfu_window = (uint32_t) n_slots*lfu_window_slots;
+            lfu_n_inc  = 0;
         }
         slot_map.assign(n_layer, nullptr);
         key_of.assign(n_slots, -1);
+        // init() also empties a used cache (e.g. after its memory was lent to a layer-major prefill):
+        // a stale count would keep it "full" with every slot empty
+        n_filled = 0;
         prev.resize(n_slots);
         next.resize(n_slots);
         for (int32_t s = 0; s < n_slots; ++s) {
@@ -199,6 +203,9 @@ struct moe_cache_lru {
         uint32_t min = UINT32_MAX;
         for (int32_t s = 0; s < n_slots; ++s) {
             const int32_t key = key_of[s];
+            if (key < 0) {
+                return s; // unused slot
+            }
             if (is_selected(il, key)) {
                 continue;
             }
@@ -359,7 +366,7 @@ struct moe_cache_lru {
             size_t i = 0;
             for (; i < misses.size(); ++i) {
                 const int32_t s = victim_lfu(il);
-                if (s < 0 || c[misses[i]] <= cnt[key_of[s]] + lfu_margin) {
+                if (s < 0 || (key_of[s] >= 0 && c[misses[i]] <= cnt[key_of[s]] + lfu_margin)) {
                     break; // the misses are sorted, the rest lose too
                 }
                 put(misses[i], s);
