@@ -373,7 +373,11 @@ private:
     struct layer_major_state {
         ggml_backend_buffer_ptr carry_buf; // [n_embd, n_carry, n_batch] F32
         ggml_context_ptr        carry_ctx; // the carry view of the current ubatch
-        ggml_backend_buffer_ptr stage_buf; // the host experts of one layer range
+        ggml_backend_buffer_ptr stage_buf; // the host experts of one layer range, if they do not fit in the MoE cache memory
+        ggml_backend_buffer_t   stage = nullptr; // the staging buffer of the current batch: stage_buf or the lent MoE cache memory
+        ggml_backend_buffer_type_t stage_buft = nullptr;
+        size_t                  stage_size = 0;
+        bool                    stage_lent = false; // stage is the MoE cache memory, reset by lm_end()
         ggml_context_ptr        stage_ctx; // the staged expert tensors of the current range
 
         std::unordered_map<const ggml_tensor *, ggml_tensor *> staged; // host experts -> staged copies
