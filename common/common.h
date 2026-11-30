@@ -623,6 +623,7 @@ struct common_params {
     int32_t moe_cache_policy   = 0;    // 0 = SLRU, 1 = LFU with decay
     float  moe_tail_ratio      = 0.0f; // with moe_tail_skip, skip only the tail misses below this share of the token's top router weight, 0 = off
     int32_t n_layer_major      = 0;    // layer-major prefill: layers per range over all ubatches of a batch, 0 = off
+    int32_t layer_major_min_tokens = 8192; // layer-major prefill only for batches of at least this many tokens
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

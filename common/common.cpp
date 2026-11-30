@@ -1784,6 +1784,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_cache_policy    = params.moe_cache_policy;
     cparams.moe_tail_ratio      = params.moe_tail_ratio;
     cparams.n_layer_major       = params.n_layer_major;
+    cparams.layer_major_min_tokens = (uint32_t) params.layer_major_min_tokens;
 
     return cparams;
 }

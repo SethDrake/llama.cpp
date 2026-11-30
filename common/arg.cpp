@@ -2812,6 +2812,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LAYER_MAJOR"));
     add_opt(common_arg(
+        {"--layer-major-min-tokens"}, "N",
+        string_format("with --layer-major, use it only for batches of at least N tokens: a shorter batch does not repay the upload "
+            "of every layer's experts and runs ubatch by ubatch (default: %d)", params.layer_major_min_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.layer_major_min_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_LAYER_MAJOR_MIN_TOKENS"));
+    add_opt(common_arg(
         {"--moe-cache-policy"}, "{classlru,lfu}",
         "MoE cache replacement: classlru = LRU per frequency class, the misses with the lowest use frequency go to the CPU by --moe-cache-cpu-share; "
             "lfu = use counts with decay, a miss is uploaded only if it is used more often than the expert it evicts, the others are "
