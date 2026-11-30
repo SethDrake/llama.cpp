@@ -2812,6 +2812,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_TAIL_RATIO"));
     add_opt(common_arg(
+        {"--layer-major"}, "N",
+        string_format("layer-major prefill: when a batch spans several ubatches, run N layers over all of them before the next N layers, "
+            "so the host experts of a layer cross PCIe once per batch instead of once per ubatch; needs -b > -ub and room in VRAM for "
+            "the experts of N layers (reduce --moe-cache-mib); qwen4exp only, 0 = off (default: %d)", params.n_layer_major),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.n_layer_major = value;
+        }
+    ).set_env("LLAMA_ARG_LAYER_MAJOR"));
+    add_opt(common_arg(
         {"--moe-cache-policy"}, "{classlru,lfu}",
         "MoE cache replacement: classlru = LRU per frequency class, the misses with the lowest use frequency go to the CPU by --moe-cache-cpu-share; "
             "lfu = use counts with decay, a miss is uploaded only if it is used more often than the expert it evicts, the others are "

@@ -375,6 +375,24 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
 
 }
 
+struct llama_memory_hybrid_idx::replay_state {
+    std::unique_ptr<kpool_layout> kpool_lay;
+    stale_pos_t mem_idx_stale;
+};
+
+std::unique_ptr<llama_memory_hybrid_idx::replay_state> llama_memory_hybrid_idx::replay_save() const {
+    auto st = std::make_unique<replay_state>();
+    st->kpool_lay     = kpool_lay ? std::make_unique<kpool_layout>(*kpool_lay) : nullptr;
+    st->mem_idx_stale = mem_idx_stale;
+
+    return st;
+}
+
+void llama_memory_hybrid_idx::replay_restore(const replay_state & st) {
+    kpool_lay     = st.kpool_lay ? std::make_unique<kpool_layout>(*st.kpool_lay) : nullptr;
+    mem_idx_stale = st.mem_idx_stale;
+}
+
 llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
 
 const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_get() const {
@@ -567,6 +585,35 @@ bool llama_memory_hybrid_idx_context::apply() {
     }
 
     return res;
+}
+
+bool llama_memory_hybrid_idx_context::replay() {
+    if (i_cur != 0 || !llama_memory_hybrid_context::replay()) {
+        return false;
+    }
+
+    if (ctx_idx && !ctx_idx->replay()) {
+        return false;
+    }
+
+    replay_saved = mem != nullptr ? mem->replay_save() : nullptr;
+
+    return true;
+}
+
+void llama_memory_hybrid_idx_context::rewind() {
+    llama_memory_hybrid_context::rewind();
+
+    if (ctx_idx) {
+        ctx_idx->rewind();
+    }
+
+    if (replay_saved) {
+        mem->replay_restore(*replay_saved);
+    }
+
+    i_cur   = 0;
+    i_kpool = SIZE_MAX;
 }
 
 bool llama_memory_hybrid_idx_context::kpool_track() const {

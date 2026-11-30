@@ -488,15 +488,22 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    // the wide residual starts as hc identical copies of the embedding
-    ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
-            ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
-            n_embd, hc, n_tokens, 1);
-    cb(res_hc, "hc_init", -1);
-    // make sure hc_init is in the same graph split as the first layer (-sm tensor)
-    ggml_build_forward_expand(gf, res_hc);
+    ggml_tensor * res_hc = nullptr;
+    if (lm_from_carry()) {
+        // layer-major: the residual of the layers before this range
+        GGML_ASSERT(lm_carry != nullptr && lm_carry->ne[0] == n_embd && lm_carry->ne[1] == hc && lm_carry->ne[2] == n_tokens);
+        res_hc = lm_carry;
+    } else {
+        // the wide residual starts as hc identical copies of the embedding
+        res_hc = ggml_repeat_4d(ctx0,
+                ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
+                n_embd, hc, n_tokens, 1);
+        cb(res_hc, "hc_init", -1);
+        // make sure hc_init is in the same graph split as the first layer (-sm tensor)
+        ggml_build_forward_expand(gf, res_hc);
+    }
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = lm_il_start; il < lm_il_end; ++il) {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
@@ -552,6 +559,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
+    }
+
+    if (lm_to_carry()) {
+        // layer-major: the next range of layers starts from here, there are no outputs yet
+        GGML_ASSERT(lm_carry != nullptr && ggml_are_same_shape(lm_carry, res_hc));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, res_hc, lm_carry));
+        return;
     }
 
     // the MTP head reads the hc-wide residual, before the final mixer

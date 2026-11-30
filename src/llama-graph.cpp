@@ -1803,6 +1803,10 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
+    lm_il_start      (params.lm_il_start),
+    lm_il_end        (params.lm_il_end < 0 ? (int32_t) hparams.n_layer() : params.lm_il_end),
+    lm_carry         (params.lm_carry),
+    lm_staged        (params.lm_staged),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -1810,6 +1814,15 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     gf               (res->get_gf()) {
         res->set_params(params);
     }
+
+ggml_tensor * llm_graph_context::lm_weight(ggml_tensor * w) const {
+    if (lm_staged == nullptr || w == nullptr) {
+        return w;
+    }
+
+    const auto it = lm_staged->find(w);
+    return it != lm_staged->end() ? it->second : w;
+}
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
     if (cb_func) {
@@ -1988,7 +2001,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
+        ggml_mul_mat_id_ext(ctx0, lm_weight(w), cur_mm, ids, w_s, x_s) :
         ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
@@ -2592,7 +2605,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+    // experts staged on the device for a layer-major range are read from there
+    const bool staged = lm_weight(down_exps) != down_exps || lm_weight(gate_up_exps) != gate_up_exps;
+    const llama_moe_cache_lookup cache = moe_cache == nullptr || staged ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, weights }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);

@@ -414,6 +414,7 @@ extern "C" {
         int32_t moe_tail_skip;      // skip the MoE cache misses that every token selects at this rank or later, 0 = off [EXPERIMENTAL]
         int32_t moe_cache_policy;   // 0 = ClassLRU, 1 = LFU with decay (needs moe_cache_cpu_share > 0) [EXPERIMENTAL]
         float  moe_tail_ratio;      // with moe_tail_skip, skip only the tail misses whose router weight is below this share of the token's top weight, 0 = off [EXPERIMENTAL]
+        int32_t n_layer_major;      // layer-major prefill: run this many layers over all ubatches of a batch before the next layers, 0 = off [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

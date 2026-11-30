@@ -121,6 +121,9 @@ public:
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
+    bool replay() override;
+    void rewind() override;
+
     //
     // llama_memory_hybrid_context
     //
