@@ -308,6 +308,134 @@ void server_prompt_cache::update() {
 }
 
 //
+// server_prefix_cache
+//
+
+size_t server_prefix_cache::size() const {
+    size_t res = 0;
+
+    for (const auto & state : states) {
+        res += state.size();
+    }
+
+    return res;
+}
+
+const server_prompt_cache_state * server_prefix_cache::find(const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora) {
+    auto it_best = states.end();
+
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        const size_t n = it->prompt.tokens.size();
+
+        if (n >= tokens.size() || !are_lora_equal(it->prompt.lora, lora)) {
+            continue;
+        }
+
+        if (it->prompt.tokens.get_common_prefix(tokens) == n && (it_best == states.end() || n > it_best->prompt.tokens.size())) {
+            it_best = it;
+        }
+    }
+
+    if (it_best == states.end()) {
+        return nullptr;
+    }
+
+    states.splice(states.end(), states, it_best);
+
+    return &states.back();
+}
+
+int32_t server_prefix_cache::observe(const server_tokens & tokens) {
+    if (tokens.empty() || tokens.has_mtmd) {
+        return 0;
+    }
+
+    auto   it_best  = heads.end();
+    size_t lcp_best = 0;
+
+    for (auto it = heads.begin(); it != heads.end(); ++it) {
+        const size_t lcp = it->get_common_prefix(tokens);
+        if (lcp > lcp_best) {
+            lcp_best = lcp;
+            it_best  = it;
+        }
+    }
+
+    auto head = tokens.clone();
+    head.keep_first(std::min(head.size(), n_head_tokens_max));
+
+    // the next request of the same conversation, an agent may also rewrite a bit of its end
+    if (it_best != heads.end() && lcp_best*10 >= it_best->size()*9) {
+        *it_best = std::move(head);
+        heads.splice(heads.end(), heads, it_best);
+        return 0;
+    }
+
+    heads.push_back(std::move(head));
+    while (heads.size() > n_heads_max) {
+        heads.pop_front();
+    }
+
+    // the snapshot must leave at least one token to process
+    if (lcp_best < (size_t) std::max(1, min_tokens) || lcp_best >= tokens.size()) {
+        return 0;
+    }
+
+    return (int32_t) lcp_best;
+}
+
+server_prompt_cache_state * server_prefix_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+    const size_t state_size_new = state_size_tgt + state_size_dft;
+
+    if (state_size_new > limit_size) {
+        SRV_WRN(" - prefix snapshot size %.3f MiB exceeds the limit %.3f MiB, skipping\n",
+                state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+        return nullptr;
+    }
+
+    // a snapshot of the same tokens is replaced
+    for (auto it = states.begin(); it != states.end();) {
+        if (it->prompt.tokens.size() == prompt.tokens.size() && it->prompt.tokens.get_common_prefix(prompt.tokens) == prompt.tokens.size() &&
+                are_lora_equal(it->prompt.lora, prompt.lora)) {
+            it = states.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    while (!states.empty() && size() + state_size_new > limit_size) {
+        SRV_INF(" - removing the least recently used prefix snapshot (%d tokens, %.3f MiB)\n",
+                states.front().prompt.n_tokens(), states.front().size() / (1024.0 * 1024.0));
+        states.pop_front();
+    }
+
+    common_state_data state_data_tgt;
+    common_state_data state_data_dft;
+
+    try {
+        state_data_tgt.resize(state_size_tgt);
+        state_data_dft.resize(state_size_dft);
+    } catch (const std::bad_alloc & e) {
+        SRV_ERR("failed to allocate memory for a prefix snapshot: %s\n", e.what());
+        return nullptr;
+    }
+
+    states.push_back({
+        /*.prompt =*/ {
+            /*.tokens      =*/ prompt.tokens.clone(),
+            /*.checkpoints =*/ {},
+            /*.lora        =*/ prompt.lora,
+        },
+        /*.data   =*/ {
+            /*.main =*/ std::move(state_data_tgt),
+            /*.drft =*/ std::move(state_data_dft),
+        },
+    });
+
+    return &states.back();
+}
+
+//
 // server_slot_sched
 //
 

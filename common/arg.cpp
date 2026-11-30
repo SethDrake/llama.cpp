@@ -1713,6 +1713,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--prefix-cache-mib"}, "N",
+        string_format("RAM in MiB for snapshots of the prompt prefixes that conversations share, e.g. the tools and the "
+            "system prompt of an agent harness; a new conversation starts from a snapshot instead of processing "
+            "the prefix again (default: %d, 0 = disabled)", params.prefix_cache_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("prefix-cache-mib must be non-negative");
+            }
+            params.prefix_cache_mib = value;
+        }
+    ).set_env("LLAMA_ARG_PREFIX_CACHE_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--prefix-min-tokens"}, "N",
+        string_format("the shortest shared prompt prefix worth a snapshot for --prefix-cache-mib (default: %d)", params.prefix_min_tokens),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("prefix-min-tokens must be positive");
+            }
+            params.prefix_min_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_PREFIX_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",

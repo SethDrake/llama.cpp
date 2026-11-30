@@ -670,6 +670,8 @@ struct common_params {
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    int32_t prefix_cache_mib    = 0;     // snapshots of the prompt prefixes shared by conversations, 0 = disabled
+    int32_t prefix_min_tokens   = 4096;  // the shortest shared prefix worth a snapshot
 
     // llama-connect params
     bool        server_connect      = false;
