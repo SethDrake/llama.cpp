@@ -408,6 +408,98 @@ static void test_server_prompt_reuse(testing & t) {
     });
 }
 
+static void test_server_prefix_cache(testing & t) {
+    // a conversation: `shared` tokens common to all, then `own` tokens of its own (from `seed`)
+    auto make = [](size_t shared, size_t own, llama_token seed) {
+        llama_tokens toks;
+        for (size_t i = 0; i < shared; i++) {
+            toks.push_back(100 + (llama_token) i);
+        }
+        for (size_t i = 0; i < own; i++) {
+            toks.push_back(seed + (llama_token) i);
+        }
+        return server_tokens(toks, false);
+    };
+
+    auto snapshot = [](server_prefix_cache & cache, const server_tokens & tokens, size_t n, size_t size) {
+        server_prompt prompt;
+        prompt.tokens = tokens.clone();
+        prompt.tokens.keep_first(n);
+        return cache.alloc(prompt, size, 0) != nullptr;
+    };
+
+    const std::vector<common_adapter_lora_info> no_lora;
+
+    t.test("observe", [&](testing & t) {
+        server_prefix_cache cache(1, 50);
+
+        const auto a1 = make(60, 40, 10000);
+        t.assert_equal("first conversation", 0, cache.observe(a1));
+
+        // the next request of the same conversation
+        const auto a2 = make(60, 80, 10000);
+        t.assert_equal("same conversation", 0, cache.observe(a2));
+        t.assert_equal("replaced, not added", (size_t) 1, cache.heads.size());
+
+        // the end rewritten a bit: still the same conversation
+        auto a3 = make(60, 75, 10000);
+        t.assert_equal("rewritten end", 0, cache.observe(a3));
+
+        // a new conversation with the same 60 tokens
+        const auto b1 = make(60, 30, 20000);
+        t.assert_equal("branch point", 60, cache.observe(b1));
+        t.assert_equal("remembered", (size_t) 2, cache.heads.size());
+
+        // too short a prefix
+        const auto c1 = make(40, 30, 30000);
+        t.assert_equal("short prefix", 0, cache.observe(c1));
+
+        // the shared prefix is the whole prompt: nothing would be left to process
+        const auto d1 = make(60, 0, 0);
+        t.assert_equal("nothing after the prefix", 0, cache.observe(d1));
+    });
+
+    t.test("find", [&](testing & t) {
+        server_prefix_cache cache(1, 50);
+
+        const auto a = make(60, 40, 10000);
+        t.assert_true("alloc 60", snapshot(cache, a, 60, 1000));
+        t.assert_true("alloc 70", snapshot(cache, a, 70, 1000));
+        t.assert_equal("two snapshots", (size_t) 2, cache.states.size());
+
+        const auto * res = cache.find(make(60, 30, 20000), no_lora);
+        t.assert_true("found", res != nullptr);
+        t.assert_equal("the one that is a prefix", 60, res ? res->prompt.n_tokens() : -1);
+        t.assert_true("most recently used last", res == &cache.states.back());
+
+        res = cache.find(make(60, 40, 10000), no_lora);
+        t.assert_equal("the longest", 70, res ? res->prompt.n_tokens() : -1);
+
+        t.assert_true("no snapshot is a prefix", cache.find(make(50, 30, 20000), no_lora) == nullptr);
+
+        // a snapshot of the whole prompt leaves nothing to process
+        t.assert_true("whole prompt", cache.find(make(60, 0, 0), no_lora) == nullptr);
+    });
+
+    t.test("alloc", [&](testing & t) {
+        server_prefix_cache cache(1, 50);
+        const size_t mib = 1024*1024;
+
+        const auto a = make(60, 40, 10000);
+        t.assert_true("over the limit", !snapshot(cache, a, 60, mib + 1));
+        t.assert_true("60", snapshot(cache, a, 60, mib/2));
+        t.assert_true("70", snapshot(cache, a, 70, mib/2));
+        t.assert_true("same tokens replaced", snapshot(cache, a, 70, mib/2));
+        t.assert_equal("two snapshots", (size_t) 2, cache.states.size());
+
+        // 60 was used last, so 70 is evicted
+        cache.find(make(60, 30, 20000), no_lora);
+        t.assert_true("80", snapshot(cache, a, 80, mib/2));
+        t.assert_equal("still two", (size_t) 2, cache.states.size());
+        t.assert_equal("least recently used evicted", 60, cache.states.front().prompt.n_tokens());
+    });
+}
+
 static void test_lora_helpers(testing & t) {
     // only pointer identity is used, never dereferenced
     auto * p0 = reinterpret_cast<llama_adapter_lora *>(0x10);
@@ -1104,6 +1196,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("server_prefix_cache", test_server_prefix_cache);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_response_terminate", test_server_response_terminate);
     t.test("decision_escape", test_decision_escape);

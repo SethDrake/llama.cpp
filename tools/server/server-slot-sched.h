@@ -110,6 +110,50 @@ struct server_prompt_cache {
     void update();
 };
 
+// snapshots of the prompt prefixes that different conversations share (the tools and the system prompt of an agent
+// harness): a new conversation starts from the snapshot instead of processing the prefix again
+// a prompt cache entry does not serve here: it holds a whole conversation, and it is skipped when the shared part
+// is a small fraction of it
+struct server_prefix_cache {
+    // the conversations remembered to find where a new one branches off
+    static constexpr size_t n_heads_max = 32;
+
+    // tokens remembered per conversation, a shared prefix is not longer
+    static constexpr size_t n_head_tokens_max = 65536;
+
+    server_prefix_cache(int32_t limit_size_mib, int32_t min_tokens) {
+        this->limit_size = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
+        this->min_tokens = min_tokens;
+    }
+
+    // the most recently used last
+    std::list<server_prompt_cache_state> states;
+
+    // the beginnings of the recent conversations, the most recent last
+    std::list<server_tokens> heads;
+
+    // in bytes
+    size_t limit_size = 0;
+
+    // the shortest prefix worth a snapshot
+    int32_t min_tokens = 0;
+
+    size_t size() const;
+
+    // the longest snapshot that is a prefix of `tokens` with at least one token after it, nullptr if none
+    // the snapshot becomes the most recently used
+    const server_prompt_cache_state * find(const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora);
+
+    // remember the prompt of a new task
+    // returns where it branches off another conversation if that is worth a snapshot, 0 otherwise
+    // a prompt that continues a remembered conversation replaces it and returns 0
+    int32_t observe(const server_tokens & tokens);
+
+    // a new entry for `prompt` with empty state buffers of these sizes, nullptr if it does not fit the limit
+    // evicts the least recently used snapshots to make room
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft);
+};
+
 // what the scheduler needs to know about a slot
 struct server_slot_info {
     int id = -1;
