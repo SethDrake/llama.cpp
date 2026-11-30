@@ -232,6 +232,10 @@ public:
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
+    // the cells for the layer-major replay (see llama_memory_context_i::replay()), empty if the cells are shared with another cache
+    llama_kv_cells_vec replay_save() const;
+    void replay_restore(const llama_kv_cells_vec & cells);
+
     //
     // input API
     //
@@ -422,6 +426,9 @@ public:
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
+    bool replay() override;
+    void rewind() override;
+
     //
     // llama_kv_cache_context specific API
     //
@@ -494,6 +501,10 @@ private:
     slot_info_vec_t sinfos;
 
     std::vector<llama_ubatch> ubatches;
+
+    // the batch-start cells for the layer-major replay
+    bool replay_on = false;
+    llama_kv_cells_vec replay_cells;
 
     //
     // data needed for building the compute graph for the current ubatch:

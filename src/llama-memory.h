@@ -95,6 +95,12 @@ struct llama_memory_context_i {
 
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
+
+    // layer-major prefill: the ubatches of the batch are applied once per layer range
+    // replay() saves the memory bookkeeping before the first apply(), returns false if the memory cannot replay
+    // rewind() restores that bookkeeping and goes back to the first ubatch, so the next apply() calls repeat the same state
+    virtual bool replay() { return false; }
+    virtual void rewind() {}
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;

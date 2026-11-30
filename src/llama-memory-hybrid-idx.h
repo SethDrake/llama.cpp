@@ -109,6 +109,11 @@ public:
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
+    // the k-pool layout and the stale positions for the layer-major replay (see llama_memory_context_i::replay())
+    struct replay_state;
+    std::unique_ptr<replay_state> replay_save() const;
+    void replay_restore(const replay_state & st);
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -180,6 +185,9 @@ public:
     bool next()  override;
     bool apply() override;
 
+    bool replay() override;
+    void rewind() override;
+
     //
     // llama_memory_hybrid_idx_context specific API
     //
@@ -234,4 +242,7 @@ private:
 
     // Positions each sequence must re-pool from, cleared only after the first ubatch succeeds
     llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();
+
+    // the batch-start memory state for the layer-major replay, null if replay() was not called
+    std::unique_ptr<llama_memory_hybrid_idx::replay_state> replay_saved;
 };

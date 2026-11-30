@@ -14,6 +14,7 @@
 
 #include <array>
 #include <map>
+#include <unordered_map>
 #include <vector>
 
 struct llama_model;
@@ -319,6 +320,22 @@ private:
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 
+    // layer-major prefill helpers, see decode()
+    // whether the batch qualifies, allocating the carry and staging buffers on first use
+    bool lm_prepare(uint32_t n_tokens_all);
+    // run the layer ranges before the last one over all ubatches of mctx, returns the decode() error code, 0 on success
+    int  lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_tokens_all, uint32_t n_outputs_all);
+    // copy the host experts of layers [il_start, il_end) to the staging buffer
+    void lm_stage(int32_t il_start, int32_t il_end);
+    // point lm.carry at the rows of the ubatch that starts at token_offset
+    void lm_set_carry(int64_t token_offset, int64_t n_tokens);
+    // remove the batch from the memory after a failed layer-major batch
+    void lm_seq_rm_batch();
+    // leave layer-major mode at the end of a batch
+    void lm_end();
+    // a layer range graph may not use every input, add the unused ones so that the scheduler assigns them a backend
+    void lm_expand_inputs(llm_graph_result * res);
+
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
@@ -345,6 +362,25 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+
+    // layer-major prefill (cparams.n_layer_major), see decode()
+    // the layers before the last range run over all ubatches of the batch, one range at a time,
+    // with the residual of each token kept in a device carry buffer and the host experts of the range staged on the device
+    struct layer_major_state {
+        ggml_backend_buffer_ptr carry_buf; // [n_embd, n_carry, n_batch] F32
+        ggml_context_ptr        carry_ctx; // the carry view of the current ubatch
+        ggml_backend_buffer_ptr stage_buf; // the host experts of one layer range
+        ggml_context_ptr        stage_ctx; // the staged expert tensors of the current range
+
+        std::unordered_map<const ggml_tensor *, ggml_tensor *> staged; // host experts -> staged copies
+
+        int32_t       il_start = 0;
+        int32_t       il_end   = -1; // < 0: the whole model, layer-major is not active
+        ggml_tensor * carry    = nullptr;
+        bool          off      = false; // the setup failed, layer-major stays off for this context
+    };
+
+    layer_major_state lm;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

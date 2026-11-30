@@ -387,6 +387,7 @@ llama_context::llama_context(
     cparams.moe_tail_skip       = params.moe_tail_skip;
     cparams.moe_cache_policy    = params.moe_cache_policy;
     cparams.moe_tail_ratio      = params.moe_tail_ratio;
+    cparams.n_layer_major       = params.n_layer_major;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -1864,6 +1865,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        if (gparams.lm_il_end >= 0) {
+            lm_expand_inputs(res);
+        }
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
@@ -1893,6 +1898,300 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     ret = GGML_STATUS_SUCCESS;
 
     return res;
+}
+
+//
+// layer-major prefill
+//
+
+// the host experts of layer il, which a layer range stages on the device
+static std::vector<ggml_tensor *> llama_lm_host_experts(const llama_model & model, int32_t il) {
+    std::vector<ggml_tensor *> res;
+
+    const auto & layer = model.layers[il];
+    for (ggml_tensor * w : { layer.ffn_gate_up_exps, layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps }) {
+        if (w != nullptr && w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer) && ggml_is_contiguous(w)) {
+            res.push_back(w);
+        }
+    }
+
+    return res;
+}
+
+bool llama_context::lm_prepare(uint32_t n_tokens_all) {
+    if (lm.off || cparams.n_layer_major <= 0) {
+        return false;
+    }
+
+    const auto & hparams = model.hparams;
+
+    const int32_t n_layer = hparams.n_layer();
+    const int32_t n_range = cparams.n_layer_major;
+
+    // the batch must span several ubatches, the layers several ranges,
+    // and the experts must be dense enough that a layer reads most of them anyway
+    if (n_tokens_all <= cparams.n_ubatch || n_range >= n_layer ||
+            (int64_t) n_tokens_all * hparams.n_expert_used() < 2 * (int64_t) hparams.n_expert) {
+        return false;
+    }
+
+    // the inner layer outputs are not available in a range graph
+    if (cparams.embeddings || layer_inp_dev != nullptr) {
+        return false;
+    }
+    for (bool inp : cparams.embeddings_layer_inp) {
+        if (inp) {
+            return false;
+        }
+    }
+
+    if (lm.carry_buf) {
+        return true;
+    }
+
+    // first use: check the model and allocate the buffers, or turn layer-major off for this context
+    lm.off = true;
+
+    if (model.arch != LLM_ARCH_QWEN4EXP) {
+        LLAMA_LOG_WARN("%s: layer-major prefill is not implemented for %s, ignoring --layer-major\n", __func__, llm_arch_name(model.arch));
+        return false;
+    }
+
+    ggml_backend_dev_t dev = model.dev_layer(0);
+    for (int32_t il = 1; il < n_layer; ++il) {
+        if (model.dev_layer(il) != dev) {
+            LLAMA_LOG_WARN("%s: layer-major prefill needs all layers on one device, ignoring --layer-major\n", __func__);
+            return false;
+        }
+    }
+    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        LLAMA_LOG_WARN("%s: layer-major prefill needs the layers on a GPU, ignoring --layer-major\n", __func__);
+        return false;
+    }
+
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+
+    // the staging buffer holds the host experts of the largest range
+    size_t stage_size = 0;
+    for (int32_t il0 = 0; il0 < n_layer; il0 += n_range) {
+        size_t size = 0;
+        for (int32_t il = il0; il < std::min(il0 + n_range, n_layer); ++il) {
+            for (const ggml_tensor * w : llama_lm_host_experts(model, il)) {
+                size += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, w), align);
+            }
+        }
+        stage_size = std::max(stage_size, size);
+    }
+
+    if (stage_size == 0) {
+        LLAMA_LOG_WARN("%s: no experts in host memory, layer-major prefill has nothing to save, ignoring --layer-major\n", __func__);
+        return false;
+    }
+
+    const int64_t n_carry    = std::max<int64_t>(1, hparams.dsv4_hc_mult);
+    const size_t  carry_size = ggml_row_size(GGML_TYPE_F32, hparams.n_embd*n_carry)*cparams.n_batch;
+
+    lm.carry_buf.reset(ggml_backend_buft_alloc_buffer(buft, carry_size));
+    lm.stage_buf.reset(lm.carry_buf ? ggml_backend_buft_alloc_buffer(buft, stage_size) : nullptr);
+    if (!lm.carry_buf || !lm.stage_buf) {
+        LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB carry + %.2f MiB experts on %s for layer-major prefill, ignoring --layer-major "
+                "(reduce --moe-cache-mib or --layer-major)\n", __func__,
+                carry_size/1024.0/1024.0, stage_size/1024.0/1024.0, ggml_backend_dev_name(dev));
+        lm.carry_buf.reset();
+        lm.stage_buf.reset();
+        return false;
+    }
+    ggml_backend_buffer_set_usage(lm.carry_buf.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+    ggml_backend_buffer_set_usage(lm.stage_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        lm.carry_ctx.reset(ggml_init(params));
+
+        params.mem_size = ggml_tensor_overhead()*4*n_range;
+        lm.stage_ctx.reset(ggml_init(params));
+    }
+
+    LLAMA_LOG_INFO("%s: layer-major prefill: %d layers per range, %.2f MiB carry + %.2f MiB experts on %s\n", __func__,
+            n_range, carry_size/1024.0/1024.0, stage_size/1024.0/1024.0, ggml_backend_dev_name(dev));
+
+    lm.off = false;
+
+    return true;
+}
+
+void llama_context::lm_stage(int32_t il_start, int32_t il_end) {
+    // the previous range may still be computing from the staging buffer
+    ggml_backend_sched_synchronize(sched.get());
+
+    ggml_backend_buffer_t      buf  = lm.stage_buf.get();
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+
+    ggml_reset(lm.stage_ctx.get());
+    lm.staged.clear();
+
+    char * base = (char *) ggml_backend_buffer_get_base(buf);
+    size_t offs = 0;
+
+    for (int32_t il = il_start; il < il_end; ++il) {
+        for (ggml_tensor * w : llama_lm_host_experts(model, il)) {
+            ggml_tensor * t = ggml_dup_tensor(lm.stage_ctx.get(), w);
+            ggml_format_name(t, "%s (layer-major)", w->name);
+
+            const size_t size = ggml_backend_buft_get_alloc_size(buft, t);
+            GGML_ASSERT(offs + size <= ggml_backend_buffer_get_size(buf));
+            if (ggml_backend_tensor_alloc(buf, t, base + offs) != GGML_STATUS_SUCCESS) {
+                GGML_ABORT("%s: failed to place %s in the staging buffer", __func__, t->name);
+            }
+            offs += GGML_PAD(size, align);
+
+            // synchronous: the copy is complete before the range graphs read it
+            ggml_backend_tensor_set(t, w->data, 0, ggml_nbytes(w));
+
+            lm.staged.emplace(w, t);
+        }
+    }
+}
+
+void llama_context::lm_set_carry(int64_t token_offset, int64_t n_tokens) {
+    const auto & hparams = model.hparams;
+
+    const int64_t n_carry = std::max<int64_t>(1, hparams.dsv4_hc_mult);
+
+    // the previous ubatch graph is built and launched, its tensor metadata is no longer read
+    ggml_reset(lm.carry_ctx.get());
+
+    ggml_tensor * t = ggml_new_tensor_3d(lm.carry_ctx.get(), GGML_TYPE_F32, hparams.n_embd, n_carry, n_tokens);
+    ggml_set_name(t, "lm_carry");
+
+    ggml_backend_buffer_t buf = lm.carry_buf.get();
+
+    char * base = (char *) ggml_backend_buffer_get_base(buf);
+    GGML_ASSERT((size_t) (token_offset + n_tokens)*t->nb[2] <= ggml_backend_buffer_get_size(buf));
+    if (ggml_backend_tensor_alloc(buf, t, base + token_offset*t->nb[2]) != GGML_STATUS_SUCCESS) {
+        GGML_ABORT("%s: failed to place the carry of the ubatch", __func__);
+    }
+
+    lm.carry = t;
+}
+
+// the decode() return code of a failed ubatch
+static int llama_decode_status_ret(ggml_status status) {
+    switch (status) {
+        case GGML_STATUS_ABORTED:      return  2;
+        case GGML_STATUS_ALLOC_FAILED: return -2;
+        case GGML_STATUS_FAILED:       return -3;
+        case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
+    }
+
+    return -3;
+}
+
+int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_tokens_all, uint32_t n_outputs_all) {
+    const int32_t n_layer = model.hparams.n_layer();
+    const int32_t n_range = cparams.n_layer_major;
+    const int32_t il_last = ((n_layer - 1)/n_range)*n_range; // the start of the last range
+
+    const auto gtype = ctx_type_to_graph_type(cparams.ctx_type);
+
+    const int64_t t_start_us = ggml_time_us();
+    int64_t t_stage_us = 0;
+
+    for (int32_t il0 = 0; il0 < il_last; il0 += n_range) {
+        const int64_t t_stage_start_us = ggml_time_us();
+        lm_stage(il0, il0 + n_range);
+        t_stage_us += ggml_time_us() - t_stage_start_us;
+
+        // the first range applies the ubatches, the others repeat the same memory state
+        if (il0 > 0) {
+            mctx->rewind();
+        }
+
+        lm.il_start = il0;
+        lm.il_end   = il0 + n_range;
+
+        int64_t n_tokens_prev = 0;
+
+        do {
+            const auto & ubatch = mctx->get_ubatch();
+
+            if (n_outputs_all == n_tokens_all) {
+                n_outputs = ubatch.n_tokens;
+            } else {
+                n_outputs = 0;
+                for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
+                    n_outputs += (uint32_t) (ubatch.output[i] != 0);
+                }
+            }
+
+            lm_set_carry(n_tokens_prev, ubatch.n_tokens);
+
+            ggml_status status;
+            if (!process_ubatch(ubatch, gtype, mctx, status)) {
+                LLAMA_LOG_WARN("%s: layer range [%d, %d) failed, removing the batch from the memory\n", __func__, lm.il_start, lm.il_end);
+                lm_seq_rm_batch();
+                return llama_decode_status_ret(status);
+            }
+
+            n_tokens_prev += ubatch.n_tokens;
+        } while (mctx->next());
+    }
+
+    // the last range runs in the regular ubatch loop of decode(), which extracts the outputs
+    const int64_t t_stage_start_us = ggml_time_us();
+    lm_stage(il_last, n_layer);
+    t_stage_us += ggml_time_us() - t_stage_start_us;
+
+    mctx->rewind();
+
+    lm.il_start = il_last;
+    lm.il_end   = n_layer;
+
+    LLAMA_LOG_INFO("%s: %u tokens, %d of %d ranges before the last: %.1f ms, of which expert staging %.1f ms\n", __func__,
+            n_tokens_all, il_last/n_range, (n_layer + n_range - 1)/n_range,
+            (ggml_time_us() - t_start_us)/1000.0, t_stage_us/1000.0);
+
+    return 0;
+}
+
+void llama_context::lm_seq_rm_batch() {
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        const llama_pos p0 = balloc->seq_pos_min(s);
+        if (p0 < 0) {
+            continue;
+        }
+
+        LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, p0);
+
+        memory->seq_rm(s, p0, -1);
+    }
+}
+
+void llama_context::lm_end() {
+    lm.il_start = 0;
+    lm.il_end   = -1;
+    lm.carry    = nullptr;
+    lm.staged.clear();
+}
+
+void llama_context::lm_expand_inputs(llm_graph_result * res) {
+    ggml_context * ctx = res->get_ctx();
+    ggml_cgraph  * gf  = res->get_gf();
+
+    // the scheduler assigns graph inputs to the CPU backend, expanding a tensor that is already in the graph does nothing
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if ((t->flags & GGML_TENSOR_FLAG_INPUT) && t->view_src == nullptr && t->op == GGML_OP_NONE) {
+            ggml_build_forward_expand(gf, t);
+        }
+    }
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
@@ -2353,6 +2652,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    // layer-major prefill: the layer ranges before the last one run over all ubatches first,
+    // then the loop below computes the last range from the carry and extracts the outputs
+    struct lm_scope {
+        llama_context * ctx;
+        ~lm_scope() { ctx->lm_end(); }
+    } lm_guard { this };
+
+    if (!has_embd_row && !has_state_row && lm_prepare(n_tokens_all) && mctx->replay()) {
+        const int ret = lm_run_ranges(mctx.get(), n_tokens_all, n_outputs_all);
+        if (ret != 0) {
+            return ret;
+        }
+    }
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -2372,9 +2685,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             n_outputs = n_outputs_new;
         }
 
+        if (lm.il_end >= 0) {
+            lm_set_carry(n_tokens_prev, ubatch.n_tokens);
+        }
+
         ggml_status status;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        if (!res && lm.il_end >= 0) {
+            // the earlier layer ranges have run the whole batch, remove all of it
+            lm_seq_rm_batch();
+            return llama_decode_status_ret(status);
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -3080,6 +3403,10 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
+        /*.lm_il_start =*/ lm.il_start,
+        /*.lm_il_end   =*/ lm.il_end,
+        /*.lm_carry    =*/ lm.carry,
+        /*.lm_staged   =*/ lm.il_end >= 0 ? &lm.staged : nullptr,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -4441,6 +4768,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_tail_skip               =*/ 0,
         /*.moe_cache_policy            =*/ 0,
         /*.moe_tail_ratio              =*/ 0.0f,
+        /*.n_layer_major               =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
