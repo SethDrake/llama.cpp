@@ -1518,6 +1518,35 @@ uint32_t llama_memory_recurrent_context::get_rs_rep(int i) const {
     return is_full ? 0 : mem->cells[i + mem->head].rs_rep;
 }
 
+bool llama_memory_recurrent_context::replay() {
+    if (status != LLAMA_MEMORY_STATUS_SUCCESS || is_full || ubatches.empty() || i_next != 0) {
+        return false;
+    }
+
+    replay_saved = std::make_unique<llama_memory_recurrent::replay_state>();
+    replay_saved->head   = mem->head;
+    replay_saved->used   = mem->used;
+    replay_saved->n      = mem->n;
+    replay_saved->rs_z   = mem->rs_z;
+    replay_saved->rs_idx = mem->rs_idx;
+    replay_saved->cells  = mem->cells;
+
+    return true;
+}
+
+void llama_memory_recurrent_context::rewind() {
+    GGML_ASSERT(replay_saved && "rewind() without replay()");
+
+    mem->head   = replay_saved->head;
+    mem->used   = replay_saved->used;
+    mem->n      = replay_saved->n;
+    mem->rs_z   = replay_saved->rs_z;
+    mem->rs_idx = replay_saved->rs_idx;
+    mem->cells  = replay_saved->cells;
+
+    i_next = 0;
+}
+
 int32_t llama_memory_recurrent_context::s_copy(int i) const {
     const uint32_t cell_idx = i + mem->head;
     const int32_t  src0     = mem->cells[cell_idx].src0;

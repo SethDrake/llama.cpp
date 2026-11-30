@@ -121,6 +121,17 @@ public:
 
     std::vector<mem_cell> cells;
 
+    // the bookkeeping saved by llama_memory_recurrent_context::replay(), see llama_memory_context_i::replay()
+    struct replay_state {
+        uint32_t head = 0;
+        uint32_t used = 0;
+        uint32_t n    = 0;
+        int32_t  rs_z = -1;
+
+        std::vector<uint32_t> rs_idx;
+        std::vector<mem_cell> cells;
+    };
+
     // per layer
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;
@@ -184,6 +195,9 @@ public:
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
+    bool replay() override;
+    void rewind() override;
+
     //
     // llama_memory_recurrent_context specific API
     //
@@ -215,6 +229,9 @@ private:
     size_t i_next = 0;
 
     std::vector<llama_ubatch> ubatches;
+
+    // the batch-start bookkeeping for the layer-major replay, empty if replay() was not called
+    std::unique_ptr<llama_memory_recurrent::replay_state> replay_saved;
 
     //
     // data needed for building the compute graph for the current ubatch:

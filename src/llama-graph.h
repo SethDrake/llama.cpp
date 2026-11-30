@@ -11,6 +11,7 @@
 #include <memory>
 #include <set>
 #include <functional>
+#include <unordered_map>
 #include <map>
 
 struct ggml_cgraph;
@@ -898,6 +899,16 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
 
+    // layer-major prefill (see llama_context::decode): the graph computes layers [lm_il_start, lm_il_end) of the ubatch
+    // lm_il_end < 0 builds the whole model
+    // a range after the first reads the residual from lm_carry, a range before the last writes it there and has no outputs
+    int32_t       lm_il_start = 0;
+    int32_t       lm_il_end   = -1;
+    ggml_tensor * lm_carry    = nullptr; // [n_embd, n_carry, n_tokens] F32 device tensor of the ubatch
+
+    // host experts copied to the device for the current layer range, read by the expert matmuls instead of the host ones
+    const std::unordered_map<const ggml_tensor *, ggml_tensor *> * lm_staged = nullptr;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -959,6 +970,11 @@ struct llm_graph_params {
         }
 
         if (n_outputs != other.n_outputs) {
+            return false;
+        }
+
+        // a layer range graph reads and writes the carry of its own ubatch
+        if (lm_il_end >= 0 || other.lm_il_end >= 0) {
             return false;
         }
 
@@ -1176,6 +1192,19 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
+
+    // layer-major prefill, see llm_graph_params::lm_il_start
+    const int32_t lm_il_start;
+    const int32_t lm_il_end; // n_layer when the graph builds the whole model
+    ggml_tensor * lm_carry;
+    const std::unordered_map<const ggml_tensor *, ggml_tensor *> * lm_staged;
+
+    // whether the graph starts from the carry instead of the input embeddings, and ends by writing the carry
+    bool lm_from_carry() const { return lm_il_start > 0; }
+    bool lm_to_carry()   const { return lm_il_end < (int32_t) n_layer; }
+
+    // the device copy of host experts w for the current layer range, w itself if not staged
+    ggml_tensor * lm_weight(ggml_tensor * w) const;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 

@@ -1147,6 +1147,25 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
     return res;
 }
 
+llama_kv_cells_vec llama_kv_cache::replay_save() const {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other) {
+        return {};
+    }
+
+    return v_cells;
+}
+
+void llama_kv_cache::replay_restore(const llama_kv_cells_vec & cells) {
+    if (other) {
+        return;
+    }
+
+    GGML_ASSERT(cells.size() == v_cells.size());
+
+    v_cells = cells;
+}
+
 void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -3154,6 +3173,25 @@ bool llama_kv_cache_context::next() {
     }
 
     return true;
+}
+
+bool llama_kv_cache_context::replay() {
+    if (status != LLAMA_MEMORY_STATUS_SUCCESS || ubatches.empty() || i_cur != 0) {
+        return false;
+    }
+
+    replay_on    = true;
+    replay_cells = kv->replay_save();
+
+    return true;
+}
+
+void llama_kv_cache_context::rewind() {
+    GGML_ASSERT(replay_on && "rewind() without replay()");
+
+    kv->replay_restore(replay_cells);
+
+    i_cur = 0;
 }
 
 bool llama_kv_cache_context::apply() {
