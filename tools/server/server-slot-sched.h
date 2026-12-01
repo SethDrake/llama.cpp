@@ -121,6 +121,9 @@ struct server_prefix_cache {
     // tokens remembered per conversation, a shared prefix is not longer
     static constexpr size_t n_head_tokens_max = 65536;
 
+    // a snapshot this close before a branch point is used instead of a new one at the branch point
+    static constexpr size_t n_close_tokens = 512;
+
     server_prefix_cache(int32_t limit_size_mib, int32_t min_tokens) {
         this->limit_size = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->min_tokens = min_tokens;
