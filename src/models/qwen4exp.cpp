@@ -1359,7 +1359,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
 public:
     llm_graph_input_qwen4exp_ple(const llama_model & model,
-                        const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
+                        const llama_kv_cache_context * mctx,
+                        llm_graph_lm_inputs * lm_inputs) : model(model), mctx(mctx), lm_inputs(lm_inputs) {}
     virtual ~llm_graph_input_qwen4exp_ple() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -1375,6 +1376,10 @@ public:
 
     // the predecessor tokens live in the attention KV cells (ext.tok)
     const llama_kv_cache_context * mctx;
+
+    // layer-major prefill: the row ids of a ubatch are the same in every layer range, the first range computes them
+    // a layer range graph is never reused, so the pointer stays as built
+    llm_graph_lm_inputs * lm_inputs;
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
@@ -1397,6 +1402,14 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
     const int64_t n_gram   = hparams.ple_ngram_size;
     const int64_t n_heads  = hparams.ple_n_heads;
+
+    if (lm_inputs && !lm_inputs->first) {
+        // the first range has prefetched the rows as well
+        const auto it = lm_inputs->ple_rows.find(lm_inputs->token_offset);
+        GGML_ASSERT(it != lm_inputs->ple_rows.end() && (int64_t) it->second.size() == n_heads * n_tokens);
+        ggml_backend_tensor_set(rows, it->second.data(), 0, it->second.size()*ggml_element_size(rows));
+        return;
+    }
     const int64_t per_gram = hparams.ple_heads_per_ngram;
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
@@ -1451,6 +1464,10 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+
+    if (lm_inputs) {
+        lm_inputs->ple_rows[lm_inputs->token_offset] = std::move(idx);
+    }
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.
@@ -1493,7 +1510,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     const int64_t n_heads = hparams.ple_n_heads;
 
     // the attention cells see every ubatch regardless of the layer types
-    auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
+    auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn(), lm_inputs);
 
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
