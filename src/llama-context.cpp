@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <typeinfo>
 #include <unordered_map>
 
 //
@@ -411,6 +412,9 @@ llama_context::llama_context(
     {
         const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
         graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
+
+        const char * LLAMA_LM_PROFILE = getenv("LLAMA_LM_PROFILE");
+        prof_on = LLAMA_LM_PROFILE && atoi(LLAMA_LM_PROFILE) != 0;
 
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
@@ -1831,6 +1835,16 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    auto & pr = prof[lm.il_end >= 0];
+    int64_t t_us = prof_on ? ggml_time_us() : 0;
+    auto prof_lap = [&](int64_t & acc) {
+        if (prof_on) {
+            const int64_t t_now_us = ggml_time_us();
+            acc += t_now_us - t_us;
+            t_us = t_now_us;
+        }
+    };
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1843,6 +1857,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+
+    prof_lap(pr.t_apply_us);
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -1871,6 +1887,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             lm_expand_inputs(res);
         }
 
+        prof_lap(pr.t_build_us);
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
@@ -1878,6 +1896,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+
+        prof_lap(pr.t_alloc_us);
+        if (prof_on) {
+            pr.n_built++;
+            pr.n_splits += ggml_backend_sched_get_n_splits(sched.get());
+            pr.n_nodes  += ggml_graph_n_nodes(gf);
+        }
     }
 
     // set the input data for the input tensors
@@ -1885,16 +1910,33 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
-        res->set_inputs(&ubatch);
+        if (prof_on) {
+            for (auto & input : res->inputs) {
+                const int64_t t_input_start_us = ggml_time_us();
+                input->set_input(&ubatch);
+                const auto & inp = *input;
+                pr.t_input_us[typeid(inp).name()] += ggml_time_us() - t_input_start_us;
+            }
+        } else {
+            res->set_inputs(&ubatch);
+        }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
+
+    prof_lap(pr.t_inputs_us);
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    if (prof_on) {
+        ggml_backend_sched_synchronize(sched.get());
+        prof_lap(pr.t_compute_us);
+        pr.n++;
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -2106,6 +2148,9 @@ void llama_context::lm_set_carry(int64_t token_offset, int64_t n_tokens) {
     }
 
     lm.carry = t;
+
+    lm.inputs.first        = lm.il_start == 0;
+    lm.inputs.token_offset = token_offset;
 }
 
 // the decode() return code of a failed ubatch
@@ -2173,7 +2218,9 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
 
         // the first range applies the ubatches, the others repeat the same memory state
         if (il0 > 0) {
+            const int64_t t_rewind_us = ggml_time_us();
             mctx->rewind();
+            prof[1].t_rewind_us += ggml_time_us() - t_rewind_us;
         }
 
         lm.il_start = il0;
@@ -2213,7 +2260,11 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
     lm_stage(il_last, n_layer);
     t_stage_us += ggml_time_us() - t_stage_start_us;
 
-    mctx->rewind();
+    {
+        const int64_t t_rewind_us = ggml_time_us();
+        mctx->rewind();
+        prof[1].t_rewind_us += ggml_time_us() - t_rewind_us;
+    }
 
     lm.il_start = il_last;
     lm.il_end   = n_layer;
@@ -2240,6 +2291,27 @@ void llama_context::lm_seq_rm_batch() {
 }
 
 void llama_context::lm_end() {
+    if (prof_on) {
+        for (int i = 0; i < 2; ++i) {
+            const auto & pr = prof[i];
+            if (pr.n < 2) {
+                continue; // single-ubatch decodes (generation) are not reported
+            }
+            LLAMA_LOG_INFO("%s: profile %s: %lld ubatches (%lld graphs built, %.1f splits, %.0f nodes per graph): "
+                    "apply %.1f ms, build %.1f ms, alloc %.1f ms, inputs %.1f ms, compute %.1f ms, rewind %.1f ms\n", __func__,
+                    i ? "range graphs" : "whole-model graphs", (long long) pr.n, (long long) pr.n_built,
+                    pr.n_built ? (double) pr.n_splits/pr.n_built : 0.0, pr.n_built ? (double) pr.n_nodes/pr.n_built : 0.0,
+                    pr.t_apply_us/1000.0, pr.t_build_us/1000.0, pr.t_alloc_us/1000.0, pr.t_inputs_us/1000.0,
+                    pr.t_compute_us/1000.0, pr.t_rewind_us/1000.0);
+            for (const auto & [name, t] : pr.t_input_us) {
+                if (t >= 10000) {
+                    LLAMA_LOG_INFO("%s:   input %s: %.1f ms\n", __func__, name.c_str(), t/1000.0);
+                }
+            }
+        }
+    }
+    prof[0] = prof[1] = ubatch_profile();
+
     if (lm.stage_lent) {
         // the staged experts are overwritten: the graphs that read them must be complete
         ggml_backend_sched_synchronize(sched.get());
@@ -2251,6 +2323,7 @@ void llama_context::lm_end() {
     lm.il_end   = -1;
     lm.carry    = nullptr;
     lm.staged.clear();
+    lm.inputs.clear();
 }
 
 void llama_context::lm_expand_inputs(llm_graph_result * res) {
@@ -2261,7 +2334,13 @@ void llama_context::lm_expand_inputs(llm_graph_result * res) {
     // so they must be allocated: each input gets a view node, as ggml_gallocr_needs_realloc checks the sizes of node sources
     // but not of unused leafs, which grow with n_kv from one ubatch to the next
     // the new views are tensors of ctx too, but they have a view_src
+    // the KQ mask is skipped: its setter leaves it alone when it is unallocated, and a range that attends through it
+    // has it as a node source anyway; expanding it would fill an n_kv x n_tokens mask for every range of every ubatch
+    // (qwen4exp QSA layers do not read it at all)
     for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (strcmp(t->name, "attn_inp_kq_mask") == 0) {
+            continue;
+        }
         if ((t->flags & GGML_TENSOR_FLAG_INPUT) && t->view_src == nullptr && t->op == GGML_OP_NONE) {
             // an empty input (e.g. no outputs in the ubatch) gets an empty view
             ggml_build_forward_expand(gf, ggml_view_1d(ctx, t, std::min<int64_t>(1, ggml_nelements(t)), 0));
@@ -3482,6 +3561,7 @@ llm_graph_params llama_context::graph_params(
         /*.lm_il_end   =*/ lm.il_end,
         /*.lm_carry    =*/ lm.carry,
         /*.lm_staged   =*/ lm.il_end >= 0 ? &lm.staged : nullptr,
+        /*.lm_inputs   =*/ lm.il_end >= 0 ? &lm.inputs : nullptr,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),

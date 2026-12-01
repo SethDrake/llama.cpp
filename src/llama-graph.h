@@ -102,6 +102,21 @@ struct llama_cross {
 
 struct llm_graph_params;
 
+// layer-major prefill: the host data of the inputs that every layer range of a ubatch sets the same way
+// the first range computes it, the later ranges of the batch copy it (llama_context::lm_*)
+struct llm_graph_lm_inputs {
+    bool    first        = true; // the first range of the batch: compute and keep
+    int64_t token_offset = 0;    // the ubatch being set, by the offset of its first token in the batch
+
+    std::unordered_map<int64_t, std::vector<int32_t>> ple_rows; // qwen4exp PLE row ids, by token offset
+
+    void clear() {
+        first        = true;
+        token_offset = 0;
+        ple_rows.clear();
+    }
+};
+
 //
 // llm_graph_input
 //
@@ -897,6 +912,9 @@ struct llm_graph_params {
     // host experts copied to the device for the current layer range, read by the expert matmuls instead of the host ones
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * lm_staged = nullptr;
 
+    // host data of the inputs that every layer range of a ubatch sets the same way, null when layer-major is not active
+    llm_graph_lm_inputs * lm_inputs = nullptr;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -1184,6 +1202,7 @@ struct llm_graph_context {
     const int32_t lm_il_end; // n_layer when the graph builds the whole model
     ggml_tensor * lm_carry;
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * lm_staged;
+    llm_graph_lm_inputs * lm_inputs;
 
     // whether the graph starts from the carry instead of the input embeddings, and ends by writing the carry
     bool lm_from_carry() const { return lm_il_start > 0; }
