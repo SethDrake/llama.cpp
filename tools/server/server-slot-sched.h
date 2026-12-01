@@ -124,6 +124,10 @@ struct server_prefix_cache {
     // a snapshot this close before a branch point is used instead of a new one at the branch point
     static constexpr size_t n_close_tokens = 512;
 
+    // a snapshot is taken this far before the branch point: the sessions of an agent differ from the first words of the
+    // user message, and the next one may branch off a few tokens earlier than the two that set the point
+    static constexpr size_t n_branch_backoff = 64;
+
     server_prefix_cache(int32_t limit_size_mib, int32_t min_tokens) {
         this->limit_size = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->min_tokens = min_tokens;
@@ -148,7 +152,7 @@ struct server_prefix_cache {
     const server_prompt_cache_state * find(const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora);
 
     // remember the prompt of a new task
-    // returns where it branches off another conversation if that is worth a snapshot, 0 otherwise
+    // returns where to take a snapshot (a little before the branch point) if that is worth it, 0 otherwise
     // a prompt that continues a remembered conversation replaces it and returns 0
     int32_t observe(const server_tokens & tokens);
 
