@@ -390,7 +390,7 @@ int32_t server_prefix_cache::observe(const server_tokens & tokens) {
         }
     }
 
-    return (int32_t) lcp_best;
+    return (int32_t) std::max(lcp_best - std::min(lcp_best, n_branch_backoff), (size_t) std::max(1, min_tokens));
 }
 
 server_prompt_cache_state * server_prefix_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
