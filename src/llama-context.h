@@ -382,6 +382,9 @@ private:
 
         std::unordered_map<const ggml_tensor *, ggml_tensor *> staged; // host experts -> staged copies
 
+        // the input data the first range computes for the later ones, filled while the graph inputs are set
+        mutable llm_graph_lm_inputs inputs;
+
         int32_t       il_start = 0;
         int32_t       il_end   = -1; // < 0: the whole model, layer-major is not active
         ggml_tensor * carry    = nullptr;
@@ -389,6 +392,15 @@ private:
     };
 
     layer_major_state lm;
+
+    // LLAMA_LM_PROFILE=1: host time of the ubatch phases (the compute is synchronized), [0] whole-model graphs, [1] layer range graphs
+    struct ubatch_profile {
+        int64_t n = 0, n_built = 0, n_splits = 0, n_nodes = 0;
+        int64_t t_apply_us = 0, t_build_us = 0, t_alloc_us = 0, t_inputs_us = 0, t_compute_us = 0, t_rewind_us = 0;
+        std::map<std::string, int64_t> t_input_us; // by input class
+    };
+    bool           prof_on = false;
+    ubatch_profile prof[2];
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

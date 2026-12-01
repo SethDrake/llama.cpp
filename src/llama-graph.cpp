@@ -1807,6 +1807,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     lm_il_end        (params.lm_il_end < 0 ? (int32_t) hparams.n_layer() : params.lm_il_end),
     lm_carry         (params.lm_carry),
     lm_staged        (params.lm_staged),
+    lm_inputs        (params.lm_inputs),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
