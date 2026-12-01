@@ -450,6 +450,10 @@ static void test_server_prefix_cache(testing & t) {
         t.assert_equal("branch point", 60, cache.observe(b1));
         t.assert_equal("remembered", (size_t) 2, cache.heads.size());
 
+        // a server with a projector (has_mtmd) and a text-only prompt
+        const server_tokens m1(make(60, 30, 40000).get_text_tokens(), true);
+        t.assert_equal("text prompt of a multimodal server", 60, cache.observe(m1));
+
         // too short a prefix
         const auto c1 = make(40, 30, 30000);
         t.assert_equal("short prefix", 0, cache.observe(c1));

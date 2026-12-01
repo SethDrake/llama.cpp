@@ -346,7 +346,7 @@ const server_prompt_cache_state * server_prefix_cache::find(const server_tokens 
 }
 
 int32_t server_prefix_cache::observe(const server_tokens & tokens) {
-    if (tokens.empty() || tokens.has_mtmd) {
+    if (tokens.empty() || tokens.has_media()) {
         return 0;
     }
 
