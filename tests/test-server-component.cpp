@@ -463,6 +463,30 @@ static void test_server_prefix_cache(testing & t) {
         t.assert_equal("nothing after the prefix", 0, cache.observe(d1));
     });
 
+    t.test("observe with snapshots", [&](testing & t) {
+        server_prefix_cache cache(1, 50);
+        const size_t n = 1000;
+
+        t.assert_equal("first conversation", 0, cache.observe(make(n, 400, 10000)));
+
+        const auto b1 = make(n, 400, 20000);
+        t.assert_equal("branch point", (int32_t) n, cache.observe(b1));
+        t.assert_true("saved", snapshot(cache, b1, n, 1000));
+
+        // the snapshot at the branch point serves the next conversation
+        t.assert_equal("snapshot at the branch point", 0, cache.observe(make(n, 400, 30000)));
+
+        // and a branch point a little after it
+        const size_t m_close = n + server_prefix_cache::n_close_tokens - 100;
+        t.assert_equal("head with more shared tokens", 0, cache.observe(make(m_close, 400, 40000)));
+        t.assert_equal("snapshot close before", 0, cache.observe(make(m_close, 400, 50000)));
+
+        // a branch point far after it gets its own snapshot
+        const size_t m_far = n + server_prefix_cache::n_close_tokens + 100;
+        t.assert_equal("head with even more shared tokens", 0, cache.observe(make(m_far, 400, 60000)));
+        t.assert_equal("snapshot far before", (int32_t) m_far, cache.observe(make(m_far, 400, 70000)));
+    });
+
     t.test("find", [&](testing & t) {
         server_prefix_cache cache(1, 50);
 

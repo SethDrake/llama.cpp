@@ -381,6 +381,15 @@ int32_t server_prefix_cache::observe(const server_tokens & tokens) {
         return 0;
     }
 
+    // the sessions of one agent branch off a few tokens apart (the first words of the user message): a snapshot that
+    // ends a little before the branch serves this prompt too, another one would only take the memory of both
+    for (const auto & state : states) {
+        const size_t n = state.prompt.tokens.size();
+        if (n + n_close_tokens >= lcp_best && n < tokens.size() && state.prompt.tokens.get_common_prefix(tokens) == n) {
+            return 0;
+        }
+    }
+
     return (int32_t) lcp_best;
 }
 
