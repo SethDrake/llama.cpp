@@ -4345,7 +4345,7 @@ private:
                                 slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
                                 slot.task->params.cache_prompt && !slot.task->is_stateless() &&
                                 slot.task->n_tokens_shared == 0 && n_decision_first < 0 &&
-                                slot.alora_invocation_start <= 0 && !input_tokens.has_mtmd;
+                                slot.alora_invocation_start <= 0 && !input_tokens.has_media();
 
                             if (use_prefix_cache) {
                                 const auto * pfx = prefix_cache->find(input_tokens, slot.lora);
