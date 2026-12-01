@@ -1930,7 +1930,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     if (prof_on) {
         ggml_backend_sched_synchronize(sched.get());
+        const int64_t t_compute_start_us = t_us;
         prof_lap(pr.t_compute_us);
+        pr.t_range_us[lm.il_start] += t_us - t_compute_start_us;
         pr.n++;
     }
 
@@ -2298,6 +2300,13 @@ void llama_context::lm_end() {
                     pr.n_built ? (double) pr.n_splits/pr.n_built : 0.0, pr.n_built ? (double) pr.n_nodes/pr.n_built : 0.0,
                     pr.t_apply_us/1000.0, pr.t_build_us/1000.0, pr.t_alloc_us/1000.0, pr.t_inputs_us/1000.0,
                     pr.t_compute_us/1000.0, pr.t_rewind_us/1000.0);
+            if (i == 1) {
+                std::string s;
+                for (const auto & [il, t] : pr.t_range_us) {
+                    s += " " + std::to_string(il) + ":" + std::to_string(t/1000);
+                }
+                LLAMA_LOG_INFO("%s:   compute ms by range start:%s\n", __func__, s.c_str());
+            }
             for (const auto & [name, t] : pr.t_input_us) {
                 if (t >= 10000) {
                     LLAMA_LOG_INFO("%s:   input %s: %.1f ms\n", __func__, name.c_str(), t/1000.0);

@@ -398,6 +398,7 @@ private:
         int64_t n = 0, n_built = 0, n_splits = 0, n_nodes = 0;
         int64_t t_apply_us = 0, t_build_us = 0, t_alloc_us = 0, t_inputs_us = 0, t_compute_us = 0, t_rewind_us = 0;
         std::map<std::string, int64_t> t_input_us; // by input class
+        std::map<int32_t, int64_t>     t_range_us; // compute by the first layer of the range
     };
     bool           prof_on = false;
     ubatch_profile prof[2];
