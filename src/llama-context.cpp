@@ -2022,12 +2022,18 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
 
     // the staging buffer holds the host experts of the largest range
     size_t stage_size = 0;
+    size_t min_layer  = 0; // the smallest layer with host experts
     for (int32_t il0 = 0; il0 < n_layer; il0 += n_range) {
         size_t size = 0;
         for (int32_t il = il0; il < std::min(il0 + n_range, n_layer); ++il) {
+            size_t size_l = 0;
             for (const ggml_tensor * w : llama_lm_host_experts(model, il)) {
-                size += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, w), align);
+                size_l += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, w), align);
             }
+            if (size_l > 0) {
+                min_layer = min_layer == 0 ? size_l : std::min(min_layer, size_l);
+            }
+            size += size_l;
         }
         stage_size = std::max(stage_size, size);
     }
@@ -2042,9 +2048,19 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
 
     // the experts of a range go to the MoE cache memory if they fit in it: the cache is emptied for the batch,
     // so the prefill needs no device memory of its own beyond the carry
-    bool in_cache = false;
+    // otherwise the MoE cache memory, if it holds a layer, joins the staging buffer, and the memory a range does not use
+    // receives the first layers of the next range while it computes (LLAMA_LM_RING=0 turns this off)
+    bool   in_cache   = false;
+    size_t cache_size = 0;
     if (moe_cache) {
         in_cache = moe_cache->lend(buft, stage_size) != nullptr;
+        if (!in_cache) {
+            const char * env = getenv("LLAMA_LM_RING");
+            if (env == nullptr || atoi(env) != 0) {
+                ggml_backend_buffer_t cache_buf = moe_cache->lend(buft, min_layer);
+                cache_size = cache_buf ? ggml_backend_buffer_get_size(cache_buf) : 0;
+            }
+        }
         moe_cache->reset();
     }
 
@@ -2064,6 +2080,7 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
     }
     lm.stage_buft = buft;
     lm.stage_size = stage_size;
+    lm.ring       = cache_size > 0;
 
     {
         ggml_init_params params = {
@@ -2075,48 +2092,177 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
 
         params.mem_size = ggml_tensor_overhead()*4*n_range;
         lm.stage_ctx.reset(ggml_init(params));
+        lm.stage_ctx_next.reset(ggml_init(params));
     }
 
+    std::string mode = in_cache ? "experts in the MoE cache memory, the cache is emptied by each layer-major batch" : "experts in a buffer of their own";
+    if (lm.ring) {
+        mode += ", the next range starts uploading to the free part of it and of the " + std::to_string(cache_size/1024/1024) +
+            " MiB MoE cache memory while a range computes, the cache is emptied by each layer-major batch";
+    }
     LLAMA_LOG_INFO("%s: layer-major prefill: %d layers per range, %.2f MiB carry + %.2f MiB experts on %s, %s\n", __func__,
-            n_range, carry_size/1024.0/1024.0, stage_size/1024.0/1024.0, ggml_backend_dev_name(dev),
-            in_cache ? "experts in the MoE cache memory, the cache is emptied by each layer-major batch" : "experts in a buffer of their own");
+            n_range, carry_size/1024.0/1024.0, stage_size/1024.0/1024.0, ggml_backend_dev_name(dev), mode.c_str());
 
     lm.off = false;
 
     return true;
 }
 
+// places a staged copy of the host experts w at base + offs of buf, offs advances past it and stays below end
+static ggml_tensor * llama_lm_place(ggml_context * ctx, ggml_backend_buffer_t buf, char * base, size_t & offs, size_t end, const ggml_tensor * w) {
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+
+    ggml_tensor * t = ggml_dup_tensor(ctx, w);
+    ggml_format_name(t, "%s (layer-major)", w->name);
+
+    const size_t size = ggml_backend_buft_get_alloc_size(buft, t);
+    GGML_ASSERT(offs + size <= end);
+    if (ggml_backend_tensor_alloc(buf, t, base + offs) != GGML_STATUS_SUCCESS) {
+        GGML_ABORT("%s: failed to place %s in the staging buffer", __func__, t->name);
+    }
+    offs += GGML_PAD(size, ggml_backend_buft_get_alignment(buft));
+
+    return t;
+}
+
 void llama_context::lm_stage(int32_t il_start, int32_t il_end) {
     // the previous range may still be computing from the staging buffer
     ggml_backend_sched_synchronize(sched.get());
 
-    ggml_backend_buffer_t      buf  = lm.stage;
-    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
-
-    const size_t align = ggml_backend_buft_get_alignment(buft);
-
-    ggml_reset(lm.stage_ctx.get());
     lm.staged.clear();
 
-    char * base = (char *) ggml_backend_buffer_get_base(buf);
-    size_t offs = 0;
+    if (!lm.ring) {
+        ggml_backend_buffer_t buf = lm.stage;
 
-    for (int32_t il = il_start; il < il_end; ++il) {
-        for (ggml_tensor * w : llama_lm_host_experts(model, il)) {
-            ggml_tensor * t = ggml_dup_tensor(lm.stage_ctx.get(), w);
-            ggml_format_name(t, "%s (layer-major)", w->name);
+        ggml_reset(lm.stage_ctx.get());
 
-            const size_t size = ggml_backend_buft_get_alloc_size(buft, t);
-            GGML_ASSERT(offs + size <= ggml_backend_buffer_get_size(buf));
-            if (ggml_backend_tensor_alloc(buf, t, base + offs) != GGML_STATUS_SUCCESS) {
-                GGML_ABORT("%s: failed to place %s in the staging buffer", __func__, t->name);
+        char * base = (char *) ggml_backend_buffer_get_base(buf);
+        size_t offs = 0;
+
+        for (int32_t il = il_start; il < il_end; ++il) {
+            for (ggml_tensor * w : llama_lm_host_experts(model, il)) {
+                ggml_tensor * t = llama_lm_place(lm.stage_ctx.get(), buf, base, offs, ggml_backend_buffer_get_size(buf), w);
+
+                // synchronous: the copy is complete before the range graphs read it
+                ggml_backend_tensor_set(t, w->data, 0, ggml_nbytes(w));
+
+                lm.staged.emplace(w, t);
             }
-            offs += GGML_PAD(size, align);
+        }
+        return;
+    }
 
-            // synchronous: the copy is complete before the range graphs read it
-            ggml_backend_tensor_set(t, w->data, 0, ggml_nbytes(w));
+    // ring mode: the layers uploaded during the previous range are in place (the caller joined the upload),
+    // their tensors are in stage_ctx_next
+    std::swap(lm.stage_ctx, lm.stage_ctx_next);
+    for (const auto & [t, w] : lm.ahead) {
+        lm.staged.emplace(w, t);
+    }
+    lm.ahead.clear();
 
-            lm.staged.emplace(w, t);
+    // the blocks of the previous range are free now
+    lm.blocks.erase(std::remove_if(lm.blocks.begin(), lm.blocks.end(),
+            [&](const layer_major_state::block & b) { return b.il < il_start || b.il >= il_end; }), lm.blocks.end());
+
+    ggml_backend_buffer_type_t buft = lm.stage_buft;
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+
+    // first fit over the arenas
+    auto find_gap = [&](size_t size, int32_t & ia, size_t & offs) {
+        for (int32_t a = 0; a < (int32_t) lm.arenas.size(); ++a) {
+            std::vector<std::pair<size_t, size_t>> used;
+            for (const auto & b : lm.blocks) {
+                if (b.ia == a) {
+                    used.emplace_back(b.offs, b.offs + b.size);
+                }
+            }
+            std::sort(used.begin(), used.end());
+
+            size_t pos = 0;
+            bool   fit = false;
+            for (const auto & [beg, end] : used) {
+                if (beg >= pos + size) {
+                    fit = true;
+                    break;
+                }
+                pos = std::max(pos, end);
+            }
+            if (fit || pos + size <= lm.arenas[a].size) {
+                ia   = a;
+                offs = pos;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // places the experts of layer il in a free block: uploaded now (the current range) or by the caller (the next one)
+    auto place_layer = [&](int32_t il, const std::vector<ggml_tensor *> & experts, bool now) {
+        size_t size = 0;
+        for (const ggml_tensor * w : experts) {
+            size += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, w), align);
+        }
+        int32_t ia   = 0;
+        size_t  offs = 0;
+        if (!find_gap(size, ia, offs)) {
+            return false;
+        }
+        lm.blocks.push_back({ ia, offs, size, il });
+
+        const auto & ar  = lm.arenas[ia];
+        const size_t end = offs + size;
+        for (ggml_tensor * w : experts) {
+            ggml_tensor * t = llama_lm_place(now ? lm.stage_ctx.get() : lm.stage_ctx_next.get(), ar.buf, ar.base, offs, end, w);
+            if (now) {
+                // synchronous: the copy is complete before the range graphs read it
+                ggml_backend_tensor_set(t, w->data, 0, ggml_nbytes(w));
+                lm.staged.emplace(w, t);
+            } else {
+                lm.ahead.emplace_back(t, w);
+            }
+        }
+        return true;
+    };
+
+    auto resident = [&](int32_t il) {
+        for (const auto & b : lm.blocks) {
+            if (b.il == il) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    bool placed = true;
+    for (int32_t il = il_start; il < il_end && placed; ++il) {
+        const auto experts = llama_lm_host_experts(model, il);
+        if (!experts.empty() && !resident(il)) {
+            placed = place_layer(il, experts, true);
+        }
+    }
+    if (!placed) {
+        // the layers uploaded ahead fragment the free memory: stage the whole range again, from empty arenas
+        // (the staging buffer alone holds the largest range)
+        lm.n_replaced++;
+        lm.blocks.clear();
+        lm.staged.clear();
+        ggml_reset(lm.stage_ctx.get());
+        for (int32_t il = il_start; il < il_end; ++il) {
+            const auto experts = llama_lm_host_experts(model, il);
+            if (!experts.empty() && !place_layer(il, experts, true)) {
+                GGML_ABORT("%s: the experts of layer %d do not fit in the staging buffer", __func__, il);
+            }
+        }
+    }
+
+    // the memory the current range does not use takes the first layers of the next range
+    ggml_reset(lm.stage_ctx_next.get());
+
+    const int32_t il_next_end = std::min(il_end + (il_end - il_start), (int32_t) model.hparams.n_layer());
+    for (int32_t il = il_end; il < il_next_end; ++il) {
+        const auto experts = llama_lm_host_experts(model, il);
+        if (!experts.empty() && !place_layer(il, experts, false)) {
+            break;
         }
     }
 }
@@ -2177,6 +2323,8 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
     const int64_t t_start_us = ggml_time_us();
     int64_t t_stage_us = 0;
     int64_t t_wait_us  = 0;
+    int64_t t_ahead_us = 0; // written by the prefetch thread, declared before it so that it outlives the join
+    int32_t n_ahead    = 0; // expert tensors uploaded ahead
 
     // while a range computes, a thread pages in the host experts of the next one, so that its staging copy
     // does not read the disk (the model may not fit in RAM, and the pages of a range are evicted by the next pass)
@@ -2186,10 +2334,22 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
         ~prefetch_join() { if (t.joinable()) { t.join(); } }
     } prefetch_guard { prefetch };
 
+    // in ring mode the thread also uploads lm.ahead, the first layers of the next range, to the free blocks;
+    // the copy runs on the per-thread stream of the thread, alongside the compute streams of the range
     auto prefetch_start = [&](int32_t il_start) {
         if (il_start < n_layer) {
             const int32_t il_end = std::min(il_start + n_range, n_layer);
-            prefetch = std::thread([this, il_start, il_end]() { llama_lm_page_in(model, il_start, il_end); });
+            n_ahead += (int32_t) lm.ahead.size();
+            prefetch = std::thread([this, il_start, il_end, ahead = lm.ahead, &t_ahead_us]() {
+                const int64_t t_ahead_start_us = ggml_time_us();
+                for (const auto & [t, w] : ahead) {
+                    llama_page_in(w->data, ggml_nbytes(w));
+                    ggml_backend_tensor_set(t, w->data, 0, ggml_nbytes(w));
+                }
+                t_ahead_us += ggml_time_us() - t_ahead_start_us;
+
+                llama_lm_page_in(model, il_start, il_end);
+            });
         }
     };
     auto prefetch_wait = [&]() {
@@ -2202,6 +2362,28 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
 
     if (lm.stage_buf) {
         lm.stage = lm.stage_buf.get();
+
+        if (lm.ring) {
+            lm.blocks.clear();
+            lm.ahead.clear();
+            lm.n_replaced = 0;
+            ggml_reset(lm.stage_ctx.get());
+            ggml_reset(lm.stage_ctx_next.get());
+
+            auto add_arena = [&](ggml_backend_buffer_t buf) {
+                lm.arenas.push_back({ buf, (char *) ggml_backend_buffer_get_base(buf), ggml_backend_buffer_get_size(buf) });
+            };
+            lm.arenas.clear();
+            add_arena(lm.stage);
+
+            // lm_end() synchronizes and resets the cache once the last range is computed;
+            // without the cache memory the ring still works, with less uploaded ahead
+            ggml_backend_buffer_t cache_buf = moe_cache->lend(lm.stage_buft, 1);
+            if (cache_buf) {
+                lm.stage_lent = true;
+                add_arena(cache_buf);
+            }
+        }
     } else {
         // lm_end() synchronizes and resets the cache once the last range is computed
         lm.stage = moe_cache->lend(lm.stage_buft, lm.stage_size);
@@ -2272,9 +2454,9 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
     lm.il_end   = n_layer;
 
     LLAMA_LOG_INFO("%s: %u tokens, %d of %d ranges before the last: %.1f ms, of which expert staging %.1f ms, "
-            "waiting for the page-in %.1f ms\n", __func__,
+            "waiting for the page-in %.1f ms; %d expert tensors uploaded during compute in %.1f ms, %d ranges staged again\n", __func__,
             n_tokens_all, il_last/n_range, (n_layer + n_range - 1)/n_range,
-            (ggml_time_us() - t_start_us)/1000.0, t_stage_us/1000.0, t_wait_us/1000.0);
+            (ggml_time_us() - t_start_us)/1000.0, t_stage_us/1000.0, t_wait_us/1000.0, n_ahead, t_ahead_us/1000.0, lm.n_replaced);
 
     return 0;
 }
@@ -2332,6 +2514,9 @@ void llama_context::lm_end() {
     lm.il_end   = -1;
     lm.carry    = nullptr;
     lm.staged.clear();
+    lm.ahead.clear();
+    lm.blocks.clear();
+    lm.arenas.clear();
     lm.inputs.clear();
 }
 
