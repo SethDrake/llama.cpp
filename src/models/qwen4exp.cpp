@@ -475,16 +475,27 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 "the indexer cache must track the attention cache cell for cell");
     }
 
+    // a layer-major range gathers the PLE rows only if one of its layers reads them: the gather runs on the host,
+    // and once the expert page-in has evicted the table pages every needless gather waits for the disk
+    bool range_has_ple = false;
+    for (int il = lm_il_start; il < lm_il_end; ++il) {
+        range_has_ple = range_has_ple || hparams.is_ple(il);
+    }
+
     ggml_tensor * ple_emb = nullptr;
-    if (hparams.ple_n_heads > 0) {
+    if (hparams.ple_n_heads > 0 && range_has_ple) {
         ple_emb = build_inp_ple(mctx_hyb);
         // make sure ple_emb and build_inp_embd are in the same graph split
         ggml_build_forward_expand(gf, ple_emb);
     }
 
-    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
-    cb(inpL, "model.input_embed", -1);
-    ggml_build_forward_expand(gf, inpL);
+    // a range that starts from the carry never reads the token embeddings
+    ggml_tensor * inpL = nullptr;
+    if (!lm_from_carry()) {
+        inpL = build_inp_embd(model.tok_embd);
+        cb(inpL, "model.input_embed", -1);
+        ggml_build_forward_expand(gf, inpL);
+    }
 
     // the QSA layers share one set of k-pool inputs
     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
@@ -1421,11 +1432,13 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_heads  = hparams.ple_n_heads;
 
     if (lm_inputs && !lm_inputs->first) {
-        // the first range has prefetched the rows as well
+        // an earlier range of this ubatch has computed and prefetched the rows, unless none of its layers reads them
         const auto it = lm_inputs->ple_rows.find(lm_inputs->token_offset);
-        GGML_ASSERT(it != lm_inputs->ple_rows.end() && (int64_t) it->second.size() == n_heads * n_tokens);
-        ggml_backend_tensor_set(rows, it->second.data(), 0, it->second.size()*ggml_element_size(rows));
-        return;
+        if (it != lm_inputs->ple_rows.end()) {
+            GGML_ASSERT((int64_t) it->second.size() == n_heads * n_tokens);
+            ggml_backend_tensor_set(rows, it->second.data(), 0, it->second.size()*ggml_element_size(rows));
+            return;
+        }
     }
     const int64_t per_gram = hparams.ple_heads_per_ngram;
     const int64_t eos      = hparams.ple_eos_token_id;
