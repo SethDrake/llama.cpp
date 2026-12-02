@@ -329,7 +329,8 @@ private:
     bool lm_prepare(uint32_t n_tokens_all);
     // run the layer ranges before the last one over all ubatches of mctx, returns the decode() error code, 0 on success
     int  lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_tokens_all, uint32_t n_outputs_all);
-    // copy the host experts of layers [il_start, il_end) to the staging buffer
+    // copy the host experts of layers [il_start, il_end) to the staging buffer,
+    // in ring mode also place the first layers of the next range in the free memory (lm.ahead, uploaded by the caller)
     void lm_stage(int32_t il_start, int32_t il_end);
     // point lm.carry at the rows of the ubatch that starts at token_offset
     void lm_set_carry(int64_t token_offset, int64_t n_tokens);
@@ -381,6 +382,27 @@ private:
         ggml_context_ptr        stage_ctx; // the staged expert tensors of the current range
 
         std::unordered_map<const ggml_tensor *, ggml_tensor *> staged; // host experts -> staged copies
+
+        // ring mode (stage_buf plus the lent MoE cache memory): the experts of each layer take a block of their own
+        // (first fit, the layers differ in size), and the memory the current range does not use receives
+        // the first layers of the next range while it computes
+        struct arena {
+            ggml_backend_buffer_t buf;
+            char *                base;
+            size_t                size;
+        };
+        struct block {
+            int32_t ia;   // arena
+            size_t  offs;
+            size_t  size;
+            int32_t il;   // the layer whose experts the block holds
+        };
+        bool                ring = false;
+        std::vector<arena>  arenas;
+        std::vector<block>  blocks;
+        int32_t             n_replaced = 0; // ranges staged again from scratch because the free memory was fragmented
+        ggml_context_ptr    stage_ctx_next; // the staged tensors of the next range, swapped with stage_ctx
+        std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> ahead; // staged copy <- host experts, uploaded during the current range
 
         // the input data the first range computes for the later ones, filled while the graph inputs are set
         mutable llm_graph_lm_inputs inputs;
