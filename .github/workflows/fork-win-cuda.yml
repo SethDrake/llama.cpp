@@ -1,8 +1,8 @@
-# Fork build: Windows x64 CUDA 12.4 and 13.4 packages laid out like the upstream release
+# Fork build: a Windows x64 CUDA 13.4 package laid out like the upstream release
 # (CPU backends + llama-server built with clang, ggml-cuda built with MSVC/nvcc) and the CUDA runtime as a separate
 # archive, named as upstream names them so that LLManager installs both the same way.
-# A pushed tag fork-b<upstream build>.<n> (fork-b12110.1) publishes a release; a branch push only builds as a check.
-# Path filters are not evaluated for tag pushes.
+# Only a pushed tag fork-b<upstream build>.<n> (fork-b12110.1) builds, and publishes a release; branch pushes do not build
+# (GitHub disables Actions on the fork for heavy usage). A manual run of a branch builds a package without a release.
 name: Fork Windows CUDA
 
 on:
@@ -10,19 +10,6 @@ on:
   push:
     tags:
       - 'fork-b*'
-    branches:
-      - 'perf/**'
-    paths: [
-      '.github/workflows/fork-win-cuda.yml',
-      '**/CMakeLists.txt',
-      '**/.cmake',
-      '**/*.h',
-      '**/*.hpp',
-      '**/*.c',
-      '**/*.cpp',
-      '**/*.cu',
-      '**/*.cuh'
-    ]
 
 permissions:
   actions: write
@@ -91,7 +78,7 @@ jobs:
     runs-on: windows-2022
     strategy:
       matrix:
-        cuda: ['12.4', '13.4']
+        cuda: ['13.4']
     steps:
       - uses: actions/checkout@v6
 
@@ -162,7 +149,7 @@ jobs:
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then name="$GITHUB_REF_NAME"; else name="${GITHUB_REF_NAME//\//-}-${GITHUB_SHA::7}"; fi
           mkdir dist
-          for v in 12.4 13.4; do
+          for v in 13.4; do
             rm -rf pkg && cp -r cpu pkg && cp cuda/cuda-bin-$v/* pkg/
             test -f pkg/llama-server.exe && test -f pkg/ggml-cuda.dll && ls cuda/cudart-bin-$v/cudart64_*.dll
             (cd pkg && zip -qr "../dist/llama-$name-bin-win-cuda-$v-x64.zip" .)
@@ -177,4 +164,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/*.zip --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$GITHUB_REF_NAME" --notes "Fork build of $GITHUB_REF_NAME at $GITHUB_SHA (Windows x64, CUDA 12.4 and 13.4)"
+            --title "$GITHUB_REF_NAME" --notes "Fork build of $GITHUB_REF_NAME at $GITHUB_SHA (Windows x64, CUDA 13.4)"
