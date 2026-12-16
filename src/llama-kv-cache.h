@@ -17,6 +17,17 @@ struct llama_context;
 // llama_kv_cache
 //
 
+// llama_context holds one while it creates its memory: the caches built meanwhile get elastic memory where they can
+struct llama_kv_elastic_scope {
+    explicit llama_kv_elastic_scope(bool on);
+    ~llama_kv_elastic_scope();
+
+    llama_kv_elastic_scope(const llama_kv_elastic_scope &) = delete;
+    llama_kv_elastic_scope & operator=(const llama_kv_elastic_scope &) = delete;
+
+    bool prev;
+};
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
@@ -232,6 +243,10 @@ public:
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
+    // elastic memory (--kv-elastic): maps the memory of the cells of sinfo and of the cells a graph views,
+    // false = the device is out of memory; always true for a cache without elastic memory
+    bool elastic_fit(const slot_info & sinfo);
+
     // the cells for the layer-major replay (see llama_memory_context_i::replay()), empty if the cells are shared with another cache
     llama_kv_cells_vec replay_save() const;
     void replay_restore(const llama_kv_cells_vec & cells);
@@ -332,6 +347,27 @@ private:
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
+
+    // elastic memory: every K/V tensor starts at a granule of its reserved range, cells [0, elastic_cells) are mapped
+    struct elastic_tensor {
+        ggml_backend_buffer_t buf;
+        size_t offs; // of the tensor in buf
+        size_t slot; // bytes reserved for the tensor, a multiple of the granularity
+        size_t row;  // bytes per cell
+    };
+    std::vector<elastic_tensor> elastic_tensors;
+
+    bool (*elastic_map_fn)  (ggml_backend_buffer_t, size_t, size_t) = nullptr;
+    void (*elastic_unmap_fn)(ggml_backend_buffer_t, size_t, size_t) = nullptr;
+
+    uint32_t elastic_cells = 0;
+
+    // places the tensors of ctx in a reserved range of buft, null if buft cannot do that
+    ggml_backend_buffer_ptr elastic_alloc(ggml_context * ctx, ggml_backend_buffer_type_t buft);
+
+    bool elastic_reserve(uint32_t n_cells); // maps at least n_cells cells
+    bool elastic_resize (uint32_t n_cells);
+    void elastic_trim(); // gives back what the used cells no longer need
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

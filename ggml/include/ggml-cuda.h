@@ -46,6 +46,17 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 GGML_BACKEND_API void * ggml_backend_cuda_host_register_mapped(void * buffer, size_t size);
 GGML_BACKEND_API void   ggml_backend_cuda_host_unregister_mapped(void * buffer);
 
+// elastic buffers (proc addresses of the same names): the address range of the whole buffer is reserved up front, tensor
+// addresses never change, physical memory is mapped per granule as the owner needs it and kernels must only touch mapped
+// memory; granularity 0 = not available (no VMM, HIP, unified memory)
+GGML_BACKEND_API size_t                ggml_backend_cuda_vmm_granularity(ggml_backend_buffer_type_t buft);
+GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_cuda_vmm_buffer_alloc(ggml_backend_buffer_type_t buft, size_t size); // nothing mapped
+// maps the granules that overlap [offset, offset + size) and zero-fills the new ones; false = out of memory, nothing changed
+GGML_BACKEND_API bool                  ggml_backend_cuda_vmm_buffer_map  (ggml_backend_buffer_t buf, size_t offset, size_t size);
+// unmaps the granules that lie fully inside [offset, offset + size), waits for the device first
+GGML_BACKEND_API void                  ggml_backend_cuda_vmm_buffer_unmap(ggml_backend_buffer_t buf, size_t offset, size_t size);
+GGML_BACKEND_API size_t                ggml_backend_cuda_vmm_buffer_mapped(ggml_backend_buffer_t buf); // bytes
+
 // parameters of the internal op "llama_moe_cache_lookup" (see llama-moe-cache.cpp), passed by address in its op params:
 // the MoE cache looks up the slots of the selected experts on the device and copies the misses from pinned host memory
 // into staging slots of the banks; bank layout: [n_slots cached][n_zero zero slots][n_stage staging slots]

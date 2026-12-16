@@ -2842,6 +2842,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_DEVICE_LOOKUP"));
     add_opt(common_arg(
+        {"--kv-elastic"},
+        "reserve the address range of the KV cache and map device memory as the cells fill, give it back when the context shrinks "
+        "(CUDA, single stream with flash attention, experimental; other caches keep the full allocation)",
+        [](common_params & params) {
+            params.kv_elastic = true;
+        }
+    ).set_env("LLAMA_ARG_KV_ELASTIC"));
+    add_opt(common_arg(
         {"--layer-major"}, "N",
         string_format("layer-major prefill: when a batch spans several ubatches, run N layers over all of them before the next N layers, "
             "so the host experts of a layer cross PCIe once per batch instead of once per ubatch; needs -b > -ub and room in VRAM for "

@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -363,6 +364,7 @@ llama_context::llama_context(
     cparams.n_layer_major       = params.n_layer_major;
     cparams.layer_major_min_tokens = params.layer_major_min_tokens;
     cparams.moe_cache_device_lookup = params.moe_cache_device_lookup;
+    cparams.kv_elastic              = params.kv_elastic;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -536,6 +538,8 @@ llama_context::llama_context(
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
             /*.no_alloc  =*/ model.no_alloc(),
         };
+
+        llama_kv_elastic_scope elastic_scope(cparams.kv_elastic);
 
         memory.reset(model.create_memory(params_mem, cparams));
     }
@@ -5181,6 +5185,7 @@ llama_context_params llama_context_default_params() {
         /*.n_layer_major               =*/ 0,
         /*.layer_major_min_tokens      =*/ 8192,
         /*.moe_cache_device_lookup     =*/ false,
+        /*.kv_elastic                  =*/ false,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
