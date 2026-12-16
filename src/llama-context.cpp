@@ -362,6 +362,7 @@ llama_context::llama_context(
     cparams.moe_tail_ratio      = params.moe_tail_ratio;
     cparams.n_layer_major       = params.n_layer_major;
     cparams.layer_major_min_tokens = params.layer_major_min_tokens;
+    cparams.moe_cache_device_lookup = params.moe_cache_device_lookup;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -604,7 +605,7 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_tail_skip, cparams.moe_tail_ratio, cparams.moe_cache_policy);
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_tail_skip, cparams.moe_tail_ratio, cparams.moe_cache_policy, cparams.moe_cache_device_lookup);
         }
 
         sched_reserve();
@@ -3845,9 +3846,16 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    if (moe_cache) {
+        moe_cache->prepare();
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+    if (moe_cache) {
+        moe_cache->launched();
     }
 
     // stop polling while the other backends wrap up
@@ -5158,6 +5166,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_tail_ratio              =*/ 0.0f,
         /*.n_layer_major               =*/ 0,
         /*.layer_major_min_tokens      =*/ 8192,
+        /*.moe_cache_device_lookup     =*/ false,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

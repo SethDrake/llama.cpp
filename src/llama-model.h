@@ -1028,6 +1028,11 @@ struct llama_model {
     llama_split_mode split_mode() const;
     bool no_alloc() const;
 
+    // a copy-on-write view of [first, last) if that range is in a file mapping of the model, see llama_mmap::map_copy
+    // returns the address of first in the view, or nullptr; release it with unmap_copy
+    void * map_copy(const void * first, const void * last) const;
+    void   unmap_copy(void * ptr) const;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // total number of parameters in the model

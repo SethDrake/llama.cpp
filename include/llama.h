@@ -416,6 +416,7 @@ extern "C" {
         float  moe_tail_ratio;      // with moe_tail_skip, skip only the tail misses whose router weight is below this share of the token's top weight, 0 = off [EXPERIMENTAL]
         int32_t n_layer_major;      // layer-major prefill: run this many layers over all ubatches of a batch before the next layers, 0 = off [EXPERIMENTAL]
         uint32_t layer_major_min_tokens; // layer-major prefill only for batches of at least this many tokens [EXPERIMENTAL]
+        bool   moe_cache_device_lookup; // look up the MoE cache on the device for small ubatches, the experts are pinned in host memory (CUDA) [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

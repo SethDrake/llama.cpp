@@ -2834,6 +2834,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_TAIL_RATIO"));
     add_opt(common_arg(
+        {"--moe-cache-device-lookup"},
+        "look up the MoE cache on the GPU for ubatches of up to 8 tokens: the host experts are pinned in RAM and the GPU copies the misses "
+        "itself, the cache is updated before the next graph (CUDA, experimental; falls back to the host lookup if the experts cannot be pinned)",
+        [](common_params & params) {
+            params.moe_cache_device_lookup = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_DEVICE_LOOKUP"));
+    add_opt(common_arg(
         {"--layer-major"}, "N",
         string_format("layer-major prefill: when a batch spans several ubatches, run N layers over all of them before the next N layers, "
             "so the host experts of a layer cross PCIe once per batch instead of once per ubatch; needs -b > -ub and room in VRAM for "

@@ -866,7 +866,39 @@ struct llama_mmap::impl {
         GGML_UNUSED(last);
     }
 
+    // copy-on-write views: base address of the view -> address returned to the caller
+    std::vector<std::pair<void *, void *>> copy_views;
+
+    void * map_copy(size_t first, size_t last) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        const size_t gran  = si.dwAllocationGranularity;
+        const size_t start = first / gran * gran;
+        const size_t len   = last - start;
+        void * base = MapViewOfFile(hMapping, FILE_MAP_COPY, (DWORD) ((uint64_t) start >> 32), (DWORD) (start & 0xffffffffu), len);
+        if (base == NULL) {
+            LLAMA_LOG_WARN("%s: MapViewOfFile(FILE_MAP_COPY) failed: %s\n", __func__, llama_format_win_err(GetLastError()).c_str());
+            return nullptr;
+        }
+        void * res = (char *) base + (first - start);
+        copy_views.emplace_back(base, res);
+        return res;
+    }
+
+    void unmap_copy(void * ptr) {
+        for (size_t i = 0; i < copy_views.size(); ++i) {
+            if (copy_views[i].second == ptr) {
+                UnmapViewOfFile(copy_views[i].first);
+                copy_views.erase(copy_views.begin() + i);
+                return;
+            }
+        }
+    }
+
     ~impl() {
+        for (const auto & v : copy_views) {
+            UnmapViewOfFile(v.first);
+        }
         if (hMapping) {
             if (addr) {
                 if (!UnmapViewOfFile(addr)) {
@@ -910,6 +942,14 @@ size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+
+#if !defined(_POSIX_MAPPED_FILES) && defined(_WIN32)
+void * llama_mmap::map_copy(size_t first, size_t last) { return first < last && last <= pimpl->size ? pimpl->map_copy(first, last) : nullptr; }
+void   llama_mmap::unmap_copy(void * ptr) { pimpl->unmap_copy(ptr); }
+#else
+void * llama_mmap::map_copy(size_t first, size_t last) { GGML_UNUSED(first); GGML_UNUSED(last); return nullptr; }
+void   llama_mmap::unmap_copy(void * ptr) { GGML_UNUSED(ptr); }
+#endif
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;

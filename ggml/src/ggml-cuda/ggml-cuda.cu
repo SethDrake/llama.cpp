@@ -3969,6 +3969,31 @@ void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
     }
 }
 
+void * ggml_backend_cuda_host_register_mapped(void * buffer, size_t size) {
+    cudaError_t err = cudaHostRegister(buffer, size, cudaHostRegisterPortable | cudaHostRegisterMapped);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        GGML_LOG_WARN("%s: failed to pin %.2f MiB of host memory: %s\n", __func__, size / 1024.0 / 1024.0, cudaGetErrorString(err));
+        return nullptr;
+    }
+    void * dev_ptr = nullptr;
+    err = cudaHostGetDevicePointer(&dev_ptr, buffer, 0);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        GGML_LOG_WARN("%s: no device address for the pinned memory: %s\n", __func__, cudaGetErrorString(err));
+        (void)cudaHostUnregister(buffer);
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    return dev_ptr;
+}
+
+void ggml_backend_cuda_host_unregister_mapped(void * buffer) {
+    if (cudaHostUnregister(buffer) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+}
+
 
 // backend device
 
@@ -4877,6 +4902,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
+    }
+    if (strcmp(name, "ggml_backend_cuda_host_register_mapped") == 0) {
+        return (void *)ggml_backend_cuda_host_register_mapped;
+    }
+    if (strcmp(name, "ggml_backend_cuda_host_unregister_mapped") == 0) {
+        return (void *)ggml_backend_cuda_host_unregister_mapped;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;

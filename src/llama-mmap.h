@@ -58,6 +58,11 @@ struct llama_mmap {
 
     void unmap_fragment(size_t first, size_t last);
 
+    // a private copy-on-write view of [first, last) of the file, at the returned address, or nullptr if not supported
+    // unlike the read-only mapping it can be pinned for device reads (Windows); it lives until unmap_copy or the end of the mapping
+    void * map_copy(size_t first, size_t last);
+    void   unmap_copy(void * ptr);
+
     static const bool SUPPORTED;
 
 private:

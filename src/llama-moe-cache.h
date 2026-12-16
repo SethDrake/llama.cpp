@@ -44,7 +44,9 @@ public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // policy 1 (LFU) uploads a miss only if it is used more often than the expert it evicts, the others go to the CPU; it needs cpu_share > 0 and ignores its value
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t tail_rank, float tail_ratio, int32_t policy);
+    // device_lookup: small ubatches look up the slots on the device and copy the misses from pinned host memory there (CUDA),
+    // the host replays the lookups while the next graph runs, see prepare(); falls back to the host lookup if the experts cannot be pinned
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t tail_rank, float tail_ratio, int32_t policy, bool device_lookup);
     ~llama_moe_cache();
 
     // the experts of w in the cache, nullptr if w is not cached
@@ -63,6 +65,11 @@ public:
 
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
+
+    // must be called before each graph compute: fetches the device lookup logs of the previous graph
+    void prepare();
+    // must be called after each graph launch: updates the cache with the fetched logs and uploads the slot maps
+    void launched();
 
     // ggml_backend_sched copy callback, returns false if src is not a slot map
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);

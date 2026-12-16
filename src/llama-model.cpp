@@ -2611,6 +2611,22 @@ bool llama_model::no_alloc() const {
     return params.no_alloc;
 }
 
+void * llama_model::map_copy(const void * first, const void * last) const {
+    for (const auto & m : pimpl->mappings) {
+        const char * base = (const char *) m->addr();
+        if (base != nullptr && (const char *) first >= base && (const char *) last <= base + m->size()) {
+            return m->map_copy((const char *) first - base, (const char *) last - base);
+        }
+    }
+    return nullptr;
+}
+
+void llama_model::unmap_copy(void * ptr) const {
+    for (const auto & m : pimpl->mappings) {
+        m->unmap_copy(ptr);
+    }
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {

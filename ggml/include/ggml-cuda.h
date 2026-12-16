@@ -40,6 +40,30 @@ GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * f
 GGML_BACKEND_API bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size);
 GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 
+// pins [buffer, buffer + size) so that kernels read it over the bus, returns its device address or NULL
+// (proc address "ggml_backend_cuda_host_register_mapped"; unlike ggml_backend_cuda_register_host_buffer it needs no
+// GGML_CUDA_REGISTER_HOST and the memory must be writable: on Windows a read-only file view cannot be pinned)
+GGML_BACKEND_API void * ggml_backend_cuda_host_register_mapped(void * buffer, size_t size);
+GGML_BACKEND_API void   ggml_backend_cuda_host_unregister_mapped(void * buffer);
+
+// parameters of the internal op "llama_moe_cache_lookup" (see llama-moe-cache.cpp), passed by address in its op params:
+// the MoE cache looks up the slots of the selected experts on the device and copies the misses from pinned host memory
+// into staging slots of the banks; bank layout: [n_slots cached][n_zero zero slots][n_stage staging slots]
+#define GGML_CUDA_MOE_LOOKUP_MAX_TENSORS 4
+#define GGML_CUDA_MOE_LOOKUP_MAX_IDS     64
+#define GGML_CUDA_MOE_LOOKUP_LOG         (1 + 2*GGML_CUDA_MOE_LOOKUP_MAX_IDS) // n_ids, the ids, their router weights (F32)
+struct ggml_cuda_moe_lookup_params {
+    int32_t n_slots;
+    int32_t n_zero;
+    int32_t n_stage;
+    int32_t tail_rank;  // misses selected only at this rank or later read a zero slot, 0 = off
+    float   tail_ratio; // > 0: only those below this share of the token's top weight (src[3] holds the weights)
+    int32_t n_tensors;
+    const void * src[GGML_CUDA_MOE_LOOKUP_MAX_TENSORS]; // device address of expert 0 of the pinned host experts
+    void *       dst[GGML_CUDA_MOE_LOOKUP_MAX_TENSORS]; // banks
+    size_t       expert_size[GGML_CUDA_MOE_LOOKUP_MAX_TENSORS]; // multiple of 16
+};
+
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 
 #ifdef  __cplusplus
