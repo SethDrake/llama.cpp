@@ -379,6 +379,7 @@ private:
         ggml_backend_buffer_type_t stage_buft = nullptr;
         size_t                  stage_size = 0;
         bool                    stage_lent = false; // stage is the MoE cache memory, reset by lm_end()
+        bool                    stage_fallback = false; // stage_buf was allocated because the MoE cache could not lend, freed by lm_end()
         ggml_context_ptr        stage_ctx; // the staged expert tensors of the current range
 
         std::unordered_map<const ggml_tensor *, ggml_tensor *> staged; // host experts -> staged copies

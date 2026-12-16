@@ -1789,6 +1789,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.layer_major_min_tokens = (uint32_t) params.layer_major_min_tokens;
     cparams.moe_cache_device_lookup = params.moe_cache_device_lookup;
     cparams.kv_elastic              = params.kv_elastic;
+    cparams.moe_cache_elastic       = params.moe_cache_elastic;
 
     return cparams;
 }

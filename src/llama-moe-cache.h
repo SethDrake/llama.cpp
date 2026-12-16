@@ -46,7 +46,9 @@ public:
     // policy 1 (LFU) uploads a miss only if it is used more often than the expert it evicts, the others go to the CPU; it needs cpu_share > 0 and ignores its value
     // device_lookup: small ubatches look up the slots on the device and copy the misses from pinned host memory there (CUDA),
     // the host replays the lookups while the next graph runs, see prepare(); falls back to the host lookup if the experts cannot be pinned
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t tail_rank, float tail_ratio, int32_t policy, bool device_lookup);
+    // elastic: the banks are reserved for the whole device memory and mapped on demand (CUDA VMM), size is the initial size;
+    // prepare() grows or shrinks the cache to keep a margin of free device memory, llama_moe_cache_reclaim() shrinks it
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t tail_rank, float tail_ratio, int32_t policy, bool device_lookup, bool elastic);
     ~llama_moe_cache();
 
     // the experts of w in the cache, nullptr if w is not cached
@@ -83,6 +85,10 @@ public:
     // the cache looks empty and must not be used until reset()
     ggml_backend_buffer_t lend(ggml_backend_buffer_type_t buft, size_t size);
 
+    // the usable size of the lent buffer, from its start: at least the size asked from lend(); an elastic cache maps only
+    // this part of its reserved buffer
+    size_t lent_size() const;
+
     // restores the cache as it was before lend(): the experts within the first `written` bytes of the lent buffer are uploaded
     // again; the caller must have synchronized the backends that used the buffer
     void reset(size_t written = SIZE_MAX);
@@ -97,8 +103,14 @@ public:
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
 private:
+    friend size_t llama_moe_cache_reclaim(ggml_backend_buffer_type_t buft, size_t bytes);
+
     struct impl;
     std::unique_ptr<impl> pimpl;
 };
 
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
+
+// shrinks the elastic MoE caches on the device of buft to free at least bytes of device memory, e.g. for an elastic kv cache
+// returns the bytes freed, 0 if there is no such cache or it is lent
+size_t llama_moe_cache_reclaim(ggml_backend_buffer_type_t buft, size_t bytes);

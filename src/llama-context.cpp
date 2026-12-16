@@ -365,6 +365,7 @@ llama_context::llama_context(
     cparams.layer_major_min_tokens = params.layer_major_min_tokens;
     cparams.moe_cache_device_lookup = params.moe_cache_device_lookup;
     cparams.kv_elastic              = params.kv_elastic;
+    cparams.moe_cache_elastic       = params.moe_cache_elastic;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -609,7 +610,7 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_tail_skip, cparams.moe_tail_ratio, cparams.moe_cache_policy, cparams.moe_cache_device_lookup);
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_tail_skip, cparams.moe_tail_ratio, cparams.moe_cache_policy, cparams.moe_cache_device_lookup, cparams.moe_cache_elastic);
         }
 
         sched_reserve();
@@ -2071,7 +2072,7 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
             const char * env = getenv("LLAMA_LM_RING");
             if (env == nullptr || atoi(env) != 0) {
                 ggml_backend_buffer_t cache_buf = moe_cache->lend(buft, min_layer);
-                cache_size = cache_buf ? ggml_backend_buffer_get_size(cache_buf) : 0;
+                cache_size = cache_buf ? moe_cache->lent_size() : 0;
             }
         }
         moe_cache->reset(0);
@@ -2146,6 +2147,8 @@ void llama_context::lm_stage(int32_t il_start, int32_t il_end) {
 
     if (!lm.ring) {
         ggml_backend_buffer_t buf = lm.stage;
+        // a lent elastic MoE cache buffer is only mapped up to its lent size
+        const size_t buf_end = lm.stage_lent ? moe_cache->lent_size() : ggml_backend_buffer_get_size(buf);
 
         ggml_reset(lm.stage_ctx.get());
 
@@ -2154,7 +2157,7 @@ void llama_context::lm_stage(int32_t il_start, int32_t il_end) {
 
         for (int32_t il = il_start; il < il_end; ++il) {
             for (ggml_tensor * w : llama_lm_host_experts(model, il)) {
-                ggml_tensor * t = llama_lm_place(lm.stage_ctx.get(), buf, base, offs, ggml_backend_buffer_get_size(buf), w);
+                ggml_tensor * t = llama_lm_place(lm.stage_ctx.get(), buf, base, offs, buf_end, w);
 
                 // synchronous: the copy is complete before the range graphs read it
                 ggml_backend_tensor_set(t, w->data, 0, ggml_nbytes(w));
@@ -2383,25 +2386,33 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
             ggml_reset(lm.stage_ctx.get());
             ggml_reset(lm.stage_ctx_next.get());
 
-            auto add_arena = [&](ggml_backend_buffer_t buf) {
-                lm.arenas.push_back({ buf, (char *) ggml_backend_buffer_get_base(buf), ggml_backend_buffer_get_size(buf) });
+            auto add_arena = [&](ggml_backend_buffer_t buf, size_t size) {
+                lm.arenas.push_back({ buf, (char *) ggml_backend_buffer_get_base(buf), size });
             };
             lm.arenas.clear();
-            add_arena(lm.stage);
+            add_arena(lm.stage, ggml_backend_buffer_get_size(lm.stage));
 
             // lm_end() synchronizes and resets the cache once the last range is computed;
             // without the cache memory the ring still works, with less uploaded ahead
             ggml_backend_buffer_t cache_buf = moe_cache->lend(lm.stage_buft, 1);
             if (cache_buf) {
                 lm.stage_lent = true;
-                add_arena(cache_buf);
+                add_arena(cache_buf, moe_cache->lent_size());
             }
         }
     } else {
         // lm_end() synchronizes and resets the cache once the last range is computed
         lm.stage = moe_cache->lend(lm.stage_buft, lm.stage_size);
-        GGML_ASSERT(lm.stage != nullptr);
-        lm.stage_lent = true;
+        lm.stage_lent = lm.stage != nullptr;
+        if (!lm.stage) {
+            // an elastic MoE cache may be unable to map the range (VRAM taken by other processes)
+            lm.stage_buf.reset(ggml_backend_buft_alloc_buffer(lm.stage_buft, lm.stage_size));
+            if (!lm.stage_buf) {
+                GGML_ABORT("%s: no device memory for the %.1f MiB layer-major staging buffer", __func__, lm.stage_size / 1024.0 / 1024.0);
+            }
+            lm.stage = lm.stage_buf.get();
+            lm.stage_fallback = true;
+        }
     }
 
     for (int32_t il0 = 0; il0 < il_last; il0 += n_range) {
@@ -2522,6 +2533,12 @@ void llama_context::lm_end() {
         // the ring may use all of the cache memory, the stage only its start
         moe_cache->reset(lm.ring ? SIZE_MAX : lm.stage_size);
         lm.stage_lent = false;
+    }
+    if (lm.stage_fallback) {
+        // the next batch tries the MoE cache memory again
+        ggml_backend_sched_synchronize(sched.get());
+        lm.stage_buf.reset();
+        lm.stage_fallback = false;
     }
     lm.stage    = nullptr;
     lm.il_start = 0;
@@ -5186,6 +5203,7 @@ llama_context_params llama_context_default_params() {
         /*.layer_major_min_tokens      =*/ 8192,
         /*.moe_cache_device_lookup     =*/ false,
         /*.kv_elastic                  =*/ false,
+        /*.moe_cache_elastic           =*/ false,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

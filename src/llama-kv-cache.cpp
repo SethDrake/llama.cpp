@@ -4,6 +4,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-moe-cache.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1317,14 +1318,47 @@ bool llama_kv_cache::elastic_resize(uint32_t n_cells) {
     }
 
     if (n_cells > old) {
-        for (size_t i = 0; i < elastic_tensors.size(); ++i) {
-            const auto & e = elastic_tensors[i];
-            if (!elastic_map_fn(e.buf, e.offs + old*e.row, (size_t) (n_cells - old)*e.row)) {
-                // give back what this call mapped; the granule holding cell old stays, it was mapped before
-                for (size_t j = 0; j <= i; ++j) {
-                    const auto & ej = elastic_tensors[j];
-                    elastic_unmap_fn(ej.buf, ej.offs + old*ej.row, ej.slot - old*ej.row);
+        // the bytes to map on each buffer type; an elastic MoE cache on the same device gives memory back first,
+        // keeping a small margin free for the compute buffers
+        std::map<ggml_backend_buffer_type_t, size_t> need;
+        for (const auto & e : elastic_tensors) {
+            need[ggml_backend_buffer_get_type(e.buf)] += (size_t) (n_cells - old)*e.row;
+        }
+        const size_t margin = 256ull*1024*1024;
+        for (const auto & [buft, bytes] : need) {
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+            size_t free = 0;
+            size_t total = 0;
+            if (dev) {
+                ggml_backend_dev_memory(dev, &free, &total);
+            }
+            if (dev && free < bytes + margin) {
+                llama_moe_cache_reclaim(buft, bytes + margin - free);
+            }
+        }
+
+        auto try_map = [&]() {
+            for (size_t i = 0; i < elastic_tensors.size(); ++i) {
+                const auto & e = elastic_tensors[i];
+                if (!elastic_map_fn(e.buf, e.offs + old*e.row, (size_t) (n_cells - old)*e.row)) {
+                    // give back what this call mapped; the granule holding cell old stays, it was mapped before
+                    for (size_t j = 0; j <= i; ++j) {
+                        const auto & ej = elastic_tensors[j];
+                        elastic_unmap_fn(ej.buf, ej.offs + old*ej.row, ej.slot - old*ej.row);
+                    }
+                    return false;
                 }
+            }
+            return true;
+        };
+
+        if (!try_map()) {
+            // the free memory estimate may be off (other processes, allocation granularity): reclaim all of it once more
+            size_t got = 0;
+            for (const auto & [buft, bytes] : need) {
+                got += llama_moe_cache_reclaim(buft, bytes + margin);
+            }
+            if (got == 0 || !try_map()) {
                 LLAMA_LOG_WARN("%s: failed to map %u cells of the elastic kv cache, %u stay mapped\n", __func__, n_cells, old);
                 return false;
             }

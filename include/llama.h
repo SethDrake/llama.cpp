@@ -418,6 +418,7 @@ extern "C" {
         uint32_t layer_major_min_tokens; // layer-major prefill only for batches of at least this many tokens [EXPERIMENTAL]
         bool   moe_cache_device_lookup; // look up the MoE cache on the device for small ubatches, the experts are pinned in host memory (CUDA) [EXPERIMENTAL]
         bool   kv_elastic;              // the KV cache reserves its address range and maps device memory as the cells fill (CUDA) [EXPERIMENTAL]
+        bool   moe_cache_elastic;       // the MoE cache follows the free device memory: grows into it, shrinks when it runs low (CUDA) [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

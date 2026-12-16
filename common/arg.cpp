@@ -2850,6 +2850,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_ELASTIC"));
     add_opt(common_arg(
+        {"--moe-cache-elastic"},
+        "size the MoE cache to the free device memory and keep it there: it grows when memory frees up and gives memory back "
+        "when it runs low (to an elastic KV cache or other processes); --moe-cache-mib is the initial size "
+        "(CUDA, experimental; margin LLAMA_MOE_CACHE_MARGIN_MIB, default 512)",
+        [](common_params & params) {
+            params.moe_cache_elastic = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_ELASTIC"));
+    add_opt(common_arg(
         {"--layer-major"}, "N",
         string_format("layer-major prefill: when a batch spans several ubatches, run N layers over all of them before the next N layers, "
             "so the host experts of a layer cross PCIe once per batch instead of once per ubatch; needs -b > -ub and room in VRAM for "

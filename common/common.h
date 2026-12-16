@@ -627,6 +627,7 @@ struct common_params {
     int32_t layer_major_min_tokens = 8192; // layer-major prefill only for batches of at least this many tokens
     bool   moe_cache_device_lookup = false; // MoE cache lookup on the device for small ubatches, experts pinned in host memory
     bool   kv_elastic = false;              // KV cache memory mapped as the cells fill (CUDA)
+    bool   moe_cache_elastic = false;       // MoE cache sized to the free device memory, resized as it changes (CUDA)
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
