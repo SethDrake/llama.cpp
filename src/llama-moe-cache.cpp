@@ -544,6 +544,7 @@ struct llama_moe_cache::impl {
     const llama_model * model_ref = nullptr;
     void (*unregister_mapped)(void *) = nullptr;
     std::vector<pinned_span> pinned_spans;
+    std::vector<std::pair<ggml_tensor *, void *>> rebound; // expert tensors pointed at their pinned copy, with the original data
     bool    dev_lookup = false;
     int32_t n_stage    = 0; // staging slots per group
     int32_t dmap_stride = 0;
@@ -929,6 +930,7 @@ struct llama_moe_cache::impl {
 
             if (dev_lookup) {
                 init_lookup_params();
+                rebind_experts();
             }
         }
 
@@ -1046,7 +1048,26 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    // points the expert tensors of the pinned spans at the pinned copy, so the CPU, the staging and the uploads read one copy:
+    // with a copy-on-write view, reading the original mapping too would keep two copies of the experts in memory
+    void rebind_experts() {
+        for (layer & l : layers) {
+            for (ggml_tensor * t : l.experts) {
+                const pinned_span * ps = span_of(t->data);
+                if (ps == nullptr || ps->host == ps->lo) {
+                    continue;
+                }
+                rebound.push_back({ t, t->data });
+                t->data = ps->host + ((const char *) t->data - ps->lo);
+            }
+        }
+    }
+
     void unpin_experts() {
+        for (const auto & [t, data] : rebound) {
+            t->data = data;
+        }
+        rebound.clear();
         for (const pinned_span & ps : pinned_spans) {
             unregister_mapped(ps.host);
             if (ps.copy_view) {
