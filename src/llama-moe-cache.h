@@ -80,11 +80,19 @@ public:
 
     // lends the device buffer of the cache on buft, e.g. to hold the experts of a layer-major prefill range,
     // nullptr if the cache has no buffer of at least size bytes on buft or it is already lent
-    // the cache is emptied and must not be used until reset()
+    // the cache looks empty and must not be used until reset()
     ggml_backend_buffer_t lend(ggml_backend_buffer_type_t buft, size_t size);
 
-    // restores an empty cache after lend(), the caller must have synchronized the backends that used the buffer
-    void reset();
+    // restores the cache as it was before lend(): the experts within the first `written` bytes of the lent buffer are uploaded
+    // again; the caller must have synchronized the backends that used the buffer
+    void reset(size_t written = SIZE_MAX);
+
+    // whether count_prefill() is used: the memory is lent and the cache replaces by LFU counts
+    bool counts_prefill() const;
+
+    // the experts selected in layer il for n_tokens tokens of a layer-major prefill, [n_tokens][n_used]: reset() counts them
+    // as generated tokens so that the cache follows the prompt
+    void count_prefill(int32_t il, const int32_t * ids, int32_t n_used, int64_t n_tokens);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

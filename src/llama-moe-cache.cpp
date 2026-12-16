@@ -221,6 +221,17 @@ struct moe_cache_lru {
         return res;
     }
 
+    // counts the experts selected by one token in layer il like a lookup of that token, for a routing computed without plan()
+    void lfu_count_token(int32_t il, const int32_t * ids, int32_t n_used) {
+        uniq.clear();
+        for (int32_t i = 0; i < n_used; ++i) {
+            if (ids[i] >= 0 && ids[i] < n_expert) {
+                uniq.push_back(ids[i]);
+            }
+        }
+        lfu_count(il);
+    }
+
     void lfu_count(int32_t il) {
         for (int32_t e : uniq) {
             uint16_t & c = cnt[make_key(il, e)];
@@ -596,6 +607,12 @@ struct llama_moe_cache::impl {
 
     // the device memory is lent out (see lend()) until reset()
     bool lent = false;
+    // the routing of the prefill that borrowed the memory, [layer][token*n_used + k], counted by reset()
+    std::vector<std::vector<int32_t>> prefill_ids;
+    int32_t prefill_n_used = 0;
+    // the cache state when it was lent, restored by reset()
+    std::vector<moe_cache_lru> saved_lru;         // [group]
+    std::vector<std::vector<int32_t>> saved_maps; // [layer] slot maps, empty for the layers without one
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t tail_rank, float tail_ratio, int32_t policy, bool device_lookup) :
             n_expert_used(model.hparams.n_expert_used_max()), model_ref(&model), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
@@ -1263,6 +1280,17 @@ struct llama_moe_cache::impl {
                     pending = false;
                 }
                 replay_due = false;
+                saved_lru.clear();
+                for (const group & g : groups) {
+                    saved_lru.push_back(g.lru);
+                }
+                saved_maps.assign(layers.size(), {});
+                for (size_t il = 0; il < layers.size(); ++il) {
+                    if (const ggml_tensor * m = layers[il].slot_map) {
+                        const int32_t * src = (const int32_t *) m->data;
+                        saved_maps[il].assign(src, src + ggml_nelements(m));
+                    }
+                }
                 empty_slot_maps();
                 lent = true;
                 return d.buf.get();
@@ -1271,17 +1299,150 @@ struct llama_moe_cache::impl {
         return nullptr;
     }
 
-    void reset() {
+    // keeps the routing of a layer-major prefill while the memory is lent
+    void count_prefill(int32_t il, const int32_t * ids, int32_t n_used, int64_t n_tokens) {
+        if (!lent || !lfu || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || n_used <= 0) {
+            return;
+        }
+        prefill_ids.resize(layers.size());
+        prefill_ids[il].insert(prefill_ids[il].end(), ids, ids + (size_t) n_used*n_tokens);
+        prefill_n_used = n_used;
+    }
+
+    // counts the prefill routing token by token across the layers, in the order of generation, so that the LFU counts
+    // follow the prompt as if it had been generated: its experts beat the ones counted before and enter the cache
+    void count_prefill_ids() {
+        if (prefill_ids.empty()) {
+            return;
+        }
+        const int64_t t0  = ggml_time_us();
+        const size_t  n_u = prefill_n_used;
+        size_t n_tokens = 0;
+        for (const auto & v : prefill_ids) {
+            n_tokens = std::max(n_tokens, v.size()/n_u);
+        }
+        for (size_t t = 0; t < n_tokens; ++t) {
+            for (size_t il = 0; il < prefill_ids.size(); ++il) {
+                const auto & v = prefill_ids[il];
+                if ((t + 1)*n_u <= v.size()) {
+                    group & g = groups[layers[il].ig];
+                    if (g.n_slots > 0) {
+                        g.lru.lfu_count_token((int32_t) il, v.data() + t*n_u, (int32_t) n_u);
+                    }
+                }
+            }
+        }
+        prefill_ids.clear();
+        LLAMA_LOG_DEBUG("%s: LFU counts of %zu prefill tokens in %.1f ms\n", __func__, n_tokens, (ggml_time_us() - t0)/1000.0);
+    }
+
+    // restores the cache as it was lent: the slots within the first `written` bytes of the lent buffers are cleared and their
+    // experts uploaded again, the rest of the memory was not touched
+    void reset(size_t written) {
         if (!lent) {
             return;
         }
-        for (device & d : devices) {
-            if (d.buf) {
-                ggml_backend_buffer_clear(d.buf.get(), 0);
+        lent = false;
+        if (saved_lru.size() != groups.size()) {
+            for (device & d : devices) {
+                if (d.buf) {
+                    ggml_backend_buffer_clear(d.buf.get(), 0);
+                }
+            }
+            init_contents();
+            count_prefill_ids();
+            return;
+        }
+        const int64_t t0 = ggml_time_us();
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            groups[ig].lru = std::move(saved_lru[ig]);
+        }
+        saved_lru.clear();
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (ggml_tensor * m = layers[il].slot_map; m != nullptr && !saved_maps[il].empty()) {
+                memcpy(m->data, saved_maps[il].data(), saved_maps[il].size()*sizeof(int32_t));
             }
         }
-        init_contents();
-        lent = false;
+        saved_maps.clear();
+        count_prefill_ids();
+
+        size_t n_restored = 0;
+        size_t bytes      = 0;
+        for (const group & g : groups) {
+            const device & d = devices[g.id];
+            if (!d.buf || g.n_slots == 0) {
+                continue;
+            }
+            const char * lo = (const char *) ggml_backend_buffer_get_base(d.buf.get());
+            const char * hi = lo + std::min(written, ggml_backend_buffer_get_size(d.buf.get()));
+            for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                n_restored += restore_bank(g, d.backend, g.banks[ip], lo, hi, g.ref[ip]->nb[2], 0.0f, bytes,
+                        [&](const layer & l, int64_t e) { return (ip < l.pinned.size() ? l.pinned[ip] : (const uint8_t *) l.experts[ip]->data) + e*l.experts[ip]->nb[2]; });
+                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                    if (ggml_tensor * bank = g.scale_banks[ip][k]) {
+                        const int64_t rows = g.scale_rows[ip][k];
+                        restore_bank(g, d.backend, bank, lo, hi, rows*sizeof(float), k == LLAMA_MOE_CACHE_SCALE_INPUT ? 1.0f : 0.0f, bytes,
+                                [&](const layer & l, int64_t e) { return (const uint8_t *) (l.scales[ip][k].data() + e*rows); });
+                    }
+                }
+            }
+        }
+        for (const auto & [dst, src] : scalar_scales) {
+            float v;
+            ggml_backend_tensor_get(src, &v, 0, sizeof(v));
+            ggml_backend_tensor_set(dst, &v, 0, sizeof(v));
+        }
+        for (const device & d : devices) {
+            if (d.dlog != nullptr) {
+                ggml_backend_tensor_memset(d.dlog, 0, 0, ggml_nbytes(d.dlog)); // may have been overwritten
+            }
+            if (d.buf) {
+                ggml_backend_synchronize(d.backend);
+            }
+        }
+        if (dev_lookup) {
+            upload_maps();
+        }
+        if (written > 0) {
+            LLAMA_LOG_DEBUG("%s: MoE cache restored: %zu experts (%.2f MiB) uploaded again in %.1f ms\n", __func__,
+                    n_restored, bytes/1024.0/1024.0, (ggml_time_us() - t0)/1000.0);
+        }
+    }
+
+    // clears the part of a bank within [lo, hi) to fill and uploads the cached experts of the slots it overlaps,
+    // src(layer, expert) is the host data of a slot; returns the number of slots uploaded
+    template <typename F>
+    size_t restore_bank(const group & g, ggml_backend_t backend, ggml_tensor * bank, const char * lo, const char * hi,
+            size_t slot_size, float fill, size_t & bytes, F && src) {
+        const char * b0 = (const char *) bank->data;
+        const char * i0 = std::max(b0, lo);
+        const char * i1 = std::min(b0 + ggml_nbytes(bank), hi);
+        if (i0 >= i1) {
+            return 0;
+        }
+        const size_t off = i0 - b0;
+        const size_t len = i1 - i0;
+        if (fill == 0.0f) {
+            ggml_backend_tensor_memset(bank, 0, off, len);
+        } else {
+            GGML_ASSERT(off % sizeof(float) == 0 && len % sizeof(float) == 0);
+            const std::vector<float> v(len/sizeof(float), fill);
+            ggml_backend_tensor_set(bank, v.data(), off, len);
+        }
+        const int64_t s0 = off/slot_size;
+        const int64_t s1 = std::min<int64_t>(g.n_slots, (off + len + slot_size - 1)/slot_size);
+        size_t n = 0;
+        for (int64_t s = s0; s < s1; ++s) {
+            const int32_t key = g.lru.key_of[s];
+            if (key < 0) {
+                continue;
+            }
+            const layer & l = layers[g.lru.key_layer(key)];
+            ggml_backend_tensor_set_async(backend, bank, src(l, g.lru.key_expert(key)), s*slot_size, slot_size);
+            bytes += slot_size;
+            n++;
+        }
+        return n;
     }
 
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
@@ -1809,8 +1970,16 @@ ggml_backend_buffer_t llama_moe_cache::lend(ggml_backend_buffer_type_t buft, siz
     return pimpl->lend(buft, size);
 }
 
-void llama_moe_cache::reset() {
-    pimpl->reset();
+void llama_moe_cache::reset(size_t written) {
+    pimpl->reset(written);
+}
+
+bool llama_moe_cache::counts_prefill() const {
+    return pimpl->lent && pimpl->lfu;
+}
+
+void llama_moe_cache::count_prefill(int32_t il, const int32_t * ids, int32_t n_used, int64_t n_tokens) {
+    pimpl->count_prefill(il, ids, n_used, n_tokens);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

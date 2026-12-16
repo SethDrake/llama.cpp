@@ -1929,6 +1929,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (lm.il_end >= 0 && moe_cache && moe_cache->counts_prefill()) {
+        ggml_backend_sched_synchronize(sched.get());
+        std::vector<int32_t> ids;
+        for (int32_t il = lm.il_start; il < lm.il_end; ++il) {
+            const ggml_tensor * topk = ggml_graph_get_tensor(res->get_gf(), format("lm_topk-%d", il).c_str());
+            if (topk != nullptr) {
+                ids.resize(ggml_nelements(topk));
+                ggml_backend_tensor_get(topk, ids.data(), 0, ggml_nbytes(topk));
+                moe_cache->count_prefill(il, ids.data(), (int32_t) topk->ne[0], topk->ne[1]);
+            }
+        }
+    }
+
     if (prof_on) {
         ggml_backend_sched_synchronize(sched.get());
         const int64_t t_compute_start_us = t_us;
@@ -2042,7 +2055,7 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
     const int64_t n_carry    = std::max<int64_t>(1, hparams.dsv4_hc_mult);
     const size_t  carry_size = ggml_row_size(GGML_TYPE_F32, hparams.n_embd*n_carry)*cparams.n_batch;
 
-    // the experts of a range go to the MoE cache memory if they fit in it: the cache is emptied for the batch,
+    // the experts of a range go to the MoE cache memory if they fit in it: the cache lends it for the batch and is restored after it,
     // so the prefill needs no device memory of its own beyond the carry
     // otherwise the MoE cache memory, if it holds a layer, joins the staging buffer, and the memory a range does not use
     // receives the first layers of the next range while it computes (LLAMA_LM_RING=0 turns this off)
@@ -2057,7 +2070,7 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
                 cache_size = cache_buf ? ggml_backend_buffer_get_size(cache_buf) : 0;
             }
         }
-        moe_cache->reset();
+        moe_cache->reset(0);
     }
 
     lm.carry_buf.reset(ggml_backend_buft_alloc_buffer(buft, carry_size));
@@ -2091,10 +2104,10 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
         lm.stage_ctx_next.reset(ggml_init(params));
     }
 
-    std::string mode = in_cache ? "experts in the MoE cache memory, the cache is emptied by each layer-major batch" : "experts in a buffer of their own";
+    std::string mode = in_cache ? "experts in the MoE cache memory, the cache is restored after each layer-major batch" : "experts in a buffer of their own";
     if (lm.ring) {
         mode += ", the next range starts uploading to the free part of it and of the " + std::to_string(cache_size/1024/1024) +
-            " MiB MoE cache memory while a range computes, the cache is emptied by each layer-major batch";
+            " MiB MoE cache memory while a range computes, the cache is restored after each layer-major batch";
     }
     LLAMA_LOG_INFO("%s: layer-major prefill: %d layers per range, %.2f MiB carry + %.2f MiB experts on %s, %s\n", __func__,
             n_range, carry_size/1024.0/1024.0, stage_size/1024.0/1024.0, ggml_backend_dev_name(dev), mode.c_str());
@@ -2502,7 +2515,8 @@ void llama_context::lm_end() {
     if (lm.stage_lent) {
         // the staged experts are overwritten: the graphs that read them must be complete
         ggml_backend_sched_synchronize(sched.get());
-        moe_cache->reset();
+        // the ring may use all of the cache memory, the stage only its start
+        moe_cache->reset(lm.ring ? SIZE_MAX : lm.stage_size);
         lm.stage_lent = false;
     }
     lm.stage    = nullptr;

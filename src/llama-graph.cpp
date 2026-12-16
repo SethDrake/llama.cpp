@@ -2538,6 +2538,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     cb(selected_experts, "ffn_moe_topk", il);
 
+    // a layer-major prefill hands the routing to the LFU counts of the MoE cache (see llama_moe_cache::count_prefill)
+    if (lm_staged != nullptr && moe_cache != nullptr && moe_cache->counts_prefill()) {
+        ggml_tensor * topk = ggml_cont(ctx0, selected_experts);
+        ggml_format_name(topk, "lm_topk-%d", il);
+        ggml_set_output(topk);
+        ggml_build_forward_expand(gf, topk);
+    }
+
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
         // TODO: Use scalar div instead when/if implemented
         ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
