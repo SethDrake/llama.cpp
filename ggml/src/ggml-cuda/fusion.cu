@@ -2013,8 +2013,54 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// RMS_NORM -> MUL -> [reshape/view nodes] -> MUL_MAT on one column via MMVQ: the norm kernel also writes the matmul
+// input as q8_1, which saves the separate quantize launch (the HC grouped norm of qwen4exp before hc_down/hc_inject)
+static int ggml_cuda_try_fuse_rms_norm_mul_mmvq(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * norm = cgraph->nodes[i];
+    if (norm->op != GGML_OP_RMS_NORM || i + 2 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty() ||
+            (norm->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, i) != 1) {
+        return 0;
+    }
+    ggml_tensor * mul = cgraph->nodes[i + 1];
+    if (mul->op != GGML_OP_MUL || (mul->src[0] == norm) == (mul->src[1] == norm) ||
+            !ggml_cuda_rms_norm_mul_q8_1_supported(norm, mul)) {
+        return 0;
+    }
+
+    int j = i + 2;
+    while (j < cgraph->n_nodes && j < i + 6 &&
+           (cgraph->nodes[j]->op == GGML_OP_RESHAPE || cgraph->nodes[j]->op == GGML_OP_VIEW)) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * mm = cgraph->nodes[j];
+    if (mm->op != GGML_OP_MUL_MAT || ggml_get_src_scale(mm, 0) || mm->src[0]->type == GGML_TYPE_PTQ1_0) {
+        return 0;
+    }
+    const ggml_tensor * src1 = mm->src[1];
+    if (src1->data != mul->data || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
+            src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || src1->ne[0] % MATRIX_ROW_PADDING != 0 ||
+            ggml_nelements(src1) != ggml_nelements(mul)) {
+        return 0;
+    }
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (!ggml_cuda_should_fuse_mul_mat_vec_q(mm) || ggml_cuda_should_use_mmq_few(mm->src[0], src1, nullptr, mm, cc)) {
+        return 0;
+    }
+
+    ggml_cuda_pool_alloc<char> q8(cuda_ctx->pool(), src1->ne[0] * sizeof(block_q8_1) / QK8_1);
+    ggml_cuda_op_rms_norm_mul_q8_1(*cuda_ctx, norm, mul, q8.get());
+    ggml_cuda_mul_mat_vec_q(*cuda_ctx, mm->src[0], src1, nullptr, mm, nullptr, q8.get());
+    return j - i;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (int n = ggml_cuda_try_fuse_rms_norm_mul_mmvq(cuda_ctx, cgraph, i)) {
         return n;
     }
 
