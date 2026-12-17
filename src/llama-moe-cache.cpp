@@ -2415,6 +2415,14 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
 
+    // the views of the cached experts go into the graph before their matmuls: a view between the gate and up matmuls
+    // would keep the backends from fusing them with the GLU (fusion matches consecutive nodes)
+    for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+        if (w != nullptr) {
+            ggml_build_forward_expand(g.gf, pimpl->get_experts(w));
+        }
+    }
+
     if (ggml_tensor * slots = pimpl->build_device_lookup(g, il, ids, selected_experts, cpu_part ? layer.weights : nullptr, cpu_part)) {
         return { il, slots, nullptr };
     }
