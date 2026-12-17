@@ -62,7 +62,8 @@ GGML_BACKEND_API size_t                ggml_backend_cuda_vmm_buffer_reserved(ggm
 // parameters of the internal op "llama_moe_cache_lookup" (see llama-moe-cache.cpp), passed by address in its op params:
 // the MoE cache looks up the slots of the selected experts on the device and copies the misses from pinned host memory
 // into staging slots of the banks; bank layout: [n_slots cached][n_zero zero slots][n_stage staging slots]
-#define GGML_CUDA_MOE_LOOKUP_MAX_TENSORS 4
+// the tensors are the experts and their per-expert scales, which are copied like the experts
+#define GGML_CUDA_MOE_LOOKUP_MAX_TENSORS 12
 #define GGML_CUDA_MOE_LOOKUP_MAX_IDS     64
 #define GGML_CUDA_MOE_LOOKUP_LOG         (1 + 2*GGML_CUDA_MOE_LOOKUP_MAX_IDS) // n_ids, the ids, their router weights (F32)
 struct ggml_cuda_moe_lookup_params {
@@ -74,7 +75,7 @@ struct ggml_cuda_moe_lookup_params {
     int32_t n_tensors;
     const void * src[GGML_CUDA_MOE_LOOKUP_MAX_TENSORS]; // device address of expert 0 of the pinned host experts
     void *       dst[GGML_CUDA_MOE_LOOKUP_MAX_TENSORS]; // banks
-    size_t       expert_size[GGML_CUDA_MOE_LOOKUP_MAX_TENSORS]; // multiple of 16
+    size_t       expert_size[GGML_CUDA_MOE_LOOKUP_MAX_TENSORS]; // multiple of 16, or of 4 for scales (src and dst aligned alike)
 };
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);

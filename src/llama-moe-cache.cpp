@@ -566,6 +566,7 @@ struct llama_moe_cache::impl {
         std::vector<const uint8_t *> pinned; // device lookup: the experts in pinned host memory, in the order of the banks
         int32_t dev_variant = 0;            // device lookup params of the last graph built: 0 with the tail skip, 1 without
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
+        std::vector<std::array<size_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_pin; // device lookup: offsets of the per-expert scales in scale_pin_host, SIZE_MAX if none
     };
 
     struct binding {
@@ -608,6 +609,9 @@ struct llama_moe_cache::impl {
     void (*unregister_mapped)(void *) = nullptr;
     std::vector<pinned_span> pinned_spans;
     std::vector<std::pair<ggml_tensor *, void *>> rebound; // expert tensors pointed at their pinned copy, with the original data
+    std::vector<float> scale_pin_buf;     // the per-expert scales of the cached layers, read by the device lookup for the staged misses
+    float * scale_pin_host = nullptr;     // page aligned start in scale_pin_buf, pinned
+    char  * scale_pin_dev  = nullptr;     // its device address
     bool    dev_lookup = false;
     int32_t n_stage    = 0; // staging slots per group
     int32_t dmap_stride = 0;
@@ -999,8 +1003,9 @@ struct llama_moe_cache::impl {
                             ggml_backend_tensor_get(scale, l.scales[ip][k].data(), 0, ggml_nbytes(scale));
                         }
                         const int64_t rows = g.scale_rows[ip][k];
-                        bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero, 0) :
-                            ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
+                        // like the cached experts, the view covers the staging slots
+                        bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero + n_stage, 0) :
+                            ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero + n_stage, scale_bank->nb[1], 0);
                         ggml_format_name(bound[k], "moe_cache.%s", scale->name);
                     }
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
@@ -1427,14 +1432,16 @@ struct llama_moe_cache::impl {
             unpin_experts();
             return false;
         };
+        // per-tensor scales do not depend on the slot, per-expert scales are staged like the experts
         for (const group & g : groups) {
-            if (g.n_scalar > 0 || g.ref.size() > GGML_CUDA_MOE_LOOKUP_MAX_TENSORS) {
-                return fail("the experts have scales or too many tensors");
+            size_t n_tensors = g.ref.size();
+            for (const auto & rows : g.scale_rows) {
+                n_tensors += (rows[0] > 0) + (rows[1] > 0);
+            }
+            if (n_tensors > GGML_CUDA_MOE_LOOKUP_MAX_TENSORS) {
+                return fail("the experts have too many tensors");
             }
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-                if (g.scale_rows[ip][0] > 0 || g.scale_rows[ip][1] > 0) {
-                    return fail("the experts have scales");
-                }
                 if (g.ref[ip]->nb[2] % 16 != 0) {
                     return fail("the expert size is not a multiple of 16 bytes");
                 }
@@ -1491,7 +1498,59 @@ struct llama_moe_cache::impl {
             pinned_spans.push_back(ps);
             total += hi - lo;
         }
+        if (!pin_scales(model, register_mapped)) {
+            return fail("the expert scales cannot be pinned");
+        }
         LLAMA_LOG_INFO("%s: pinned %.2f GiB of host experts in %.1f s\n", __func__, total/1024.0/1024.0/1024.0, (ggml_time_us() - t0)/1e6);
+        return true;
+    }
+
+    // copies the per-expert scales of the cached layers into one pinned host array, for the staged misses of the device lookup
+    bool pin_scales(const llama_model & model, void * (*register_mapped)(void *, size_t)) {
+        const size_t page = 4096;
+        size_t n = 0;
+        for (const group & g : groups) {
+            for (int32_t il : g.layers) {
+                std::vector<llama_moe_cache_scales> scales;
+                const auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
+                layer & l = layers[il];
+                l.scale_pin.assign(experts.size(), { SIZE_MAX, SIZE_MAX });
+                for (size_t ip = 0; ip < experts.size(); ++ip) {
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        if (g.scale_rows[ip][k] > 0) {
+                            l.scale_pin[ip][k] = n;
+                            n += ggml_nelements(scales[ip][k]);
+                        }
+                    }
+                }
+            }
+        }
+        if (n == 0) {
+            return true;
+        }
+        const size_t size = GGML_PAD(n*sizeof(float), page);
+        scale_pin_buf.assign((size + 2*page)/sizeof(float), 0.0f);
+        scale_pin_host = (float *) GGML_PAD((uintptr_t) scale_pin_buf.data(), page);
+        for (const group & g : groups) {
+            for (int32_t il : g.layers) {
+                std::vector<llama_moe_cache_scales> scales;
+                llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
+                const layer & l = layers[il];
+                for (size_t ip = 0; ip < l.scale_pin.size(); ++ip) {
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        if (l.scale_pin[ip][k] != SIZE_MAX) {
+                            ggml_backend_tensor_get(scales[ip][k], scale_pin_host + l.scale_pin[ip][k], 0, ggml_nbytes(scales[ip][k]));
+                        }
+                    }
+                }
+            }
+        }
+        scale_pin_dev = (char *) register_mapped(scale_pin_host, size);
+        if (scale_pin_dev == nullptr) {
+            scale_pin_host = nullptr;
+            scale_pin_buf.clear();
+            return false;
+        }
         return true;
     }
 
@@ -1522,6 +1581,15 @@ struct llama_moe_cache::impl {
             }
         }
         pinned_spans.clear();
+        if (scale_pin_dev != nullptr) {
+            unregister_mapped(scale_pin_host);
+        }
+        scale_pin_dev  = nullptr;
+        scale_pin_host = nullptr;
+        scale_pin_buf.clear();
+        for (layer & l : layers) {
+            l.scale_pin.clear();
+        }
     }
 
     const pinned_span * span_of(const void * p) const {
@@ -1561,6 +1629,18 @@ struct llama_moe_cache::impl {
                 p.src[ip]          = ps->dev + off;
                 p.dst[ip]          = g.banks[ip]->data;
                 p.expert_size[ip]  = l.experts[ip]->nb[2];
+            }
+            for (size_t ip = 0; ip < l.scale_pin.size(); ++ip) {
+                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                    if (l.scale_pin[ip][k] == SIZE_MAX) {
+                        continue;
+                    }
+                    GGML_ASSERT(p.n_tensors < GGML_CUDA_MOE_LOOKUP_MAX_TENSORS && g.scale_banks[ip][k] != nullptr);
+                    p.src[p.n_tensors]         = scale_pin_dev + l.scale_pin[ip][k]*sizeof(float);
+                    p.dst[p.n_tensors]         = g.scale_banks[ip][k]->data;
+                    p.expert_size[p.n_tensors] = g.scale_rows[ip][k]*sizeof(float);
+                    p.n_tensors++;
+                }
             }
             ggml_cuda_moe_lookup_params & p1 = lookup_params[2*il + 1];
             p1 = p;
@@ -2248,6 +2328,14 @@ struct llama_moe_cache::impl {
                     }
                     ggml_backend_tensor_set_async(be, bank, l.pinned[ip] + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
                     bytes += n*expert_size;
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                            const int64_t rows = g.scale_rows[ip][k];
+                            const size_t scale_size = rows*sizeof(float);
+                            ggml_backend_tensor_set_async(be, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
+                            bytes += n*scale_size;
+                        }
+                    }
                     i += n;
                 }
             }

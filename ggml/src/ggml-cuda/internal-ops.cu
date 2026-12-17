@@ -134,6 +134,18 @@ static __global__ void moe_cache_lookup(const int32_t * __restrict__ ids, const 
     }
     const size_t stride = (size_t) gridDim.x*blockDim.x;
     for (int ip = 0; ip < p.n_tensors; ++ip) {
+        if (p.expert_size[ip] % 16 != 0) {
+            // per-expert scales: a few floats per miss
+            const size_t n4    = p.expert_size[ip] / 4;
+            const size_t total = n4*n_miss;
+            const float * src  = (const float *) p.src[ip];
+            float       * dst  = (float *) p.dst[ip] + (size_t) (p.n_slots + p.n_zero)*n4;
+            for (size_t i = (size_t) blockIdx.x*blockDim.x + t; i < total; i += stride) {
+                const size_t k = i / n4;
+                dst[i] = src[(size_t) s_miss[k]*n4 + (i - k*n4)];
+            }
+            continue;
+        }
         // the staged misses of a tensor as one flat range of int4: miss k, element j is at k*n16 + j
         const size_t n16   = p.expert_size[ip] / 16;
         const size_t total = n16*n_miss;
@@ -188,7 +200,8 @@ static bool ggml_cuda_moe_lookup_supported(const ggml_tensor * op) {
         return false;
     }
     for (int ip = 0; ip < p->n_tensors; ++ip) {
-        if (p->expert_size[ip] % 16 != 0 || (uintptr_t) p->src[ip] % 16 != 0 || (uintptr_t) p->dst[ip] % 16 != 0) {
+        const size_t align = p->expert_size[ip] % 16 == 0 ? 16 : 4;
+        if (p->expert_size[ip] == 0 || p->expert_size[ip] % 4 != 0 || (uintptr_t) p->src[ip] % align != 0 || (uintptr_t) p->dst[ip] % align != 0) {
             return false;
         }
     }
