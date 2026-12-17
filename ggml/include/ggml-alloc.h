@@ -73,6 +73,14 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// optional hooks for buffers that back their address range with memory on demand:
+// alloc_fn allocates a buffer of a chunk (NULL: the buffer type allocates it),
+// map_fn makes the first size bytes of a chunk usable before ggml_gallocr_alloc_graph places the tensors of a graph in it
+// (size is the peak of the current allocation plan, not the chunk size); a false return fails the allocation
+typedef ggml_backend_buffer_t (*ggml_gallocr_alloc_fn)(ggml_backend_buffer_type_t buft, size_t size, void * user_data);
+typedef bool                  (*ggml_gallocr_map_fn)  (ggml_backend_buffer_t buffer, size_t size, void * user_data);
+GGML_API void ggml_gallocr_set_hooks(ggml_gallocr_t galloc, ggml_gallocr_alloc_fn alloc_fn, ggml_gallocr_map_fn map_fn, void * user_data);
+
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
 

@@ -1528,6 +1528,18 @@ void ggml_backend_cuda_vmm_buffer_unmap(ggml_backend_buffer_t buf, size_t offset
 #endif
 }
 
+size_t ggml_backend_cuda_vmm_buffer_reserved(ggml_backend_buffer_t buf) {
+#ifdef GGML_CUDA_VMM_BUFFER
+    if (buf == nullptr || !ggml_backend_buffer_is_cuda(buf)) {
+        return 0;
+    }
+    return ((ggml_backend_cuda_buffer_context *) buf->context)->vmm_size;
+#else
+    GGML_UNUSED(buf);
+    return 0;
+#endif
+}
+
 size_t ggml_backend_cuda_vmm_buffer_mapped(ggml_backend_buffer_t buf) {
 #ifdef GGML_CUDA_VMM_BUFFER
     return ggml_backend_cuda_vmm_buffer_ctx(buf)->vmm_mapped;
@@ -5160,6 +5172,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_vmm_buffer_mapped") == 0) {
         return (void *)ggml_backend_cuda_vmm_buffer_mapped;
+    }
+    if (strcmp(name, "ggml_backend_cuda_vmm_buffer_reserved") == 0) {
+        return (void *)ggml_backend_cuda_vmm_buffer_reserved;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;

@@ -324,6 +324,23 @@ private:
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 
+    // elastic compute buffers (with kv_elastic): CUDA VMM buffers that reserve the worst-case graph and map memory up to the
+    // peak of the graphs run; the memory above the current peak is given back when the elastic kv cache shrinks
+    struct compute_vmm_fns {
+        size_t                (*gran)    (ggml_backend_buffer_type_t)                = nullptr;
+        ggml_backend_buffer_t (*alloc)   (ggml_backend_buffer_type_t, size_t)        = nullptr;
+        bool                  (*map)     (ggml_backend_buffer_t, size_t, size_t)     = nullptr;
+        void                  (*unmap)   (ggml_backend_buffer_t, size_t, size_t)     = nullptr;
+        size_t                (*mapped)  (ggml_backend_buffer_t)                     = nullptr;
+        size_t                (*reserved)(ggml_backend_buffer_t)                     = nullptr;
+    };
+    compute_vmm_fns cvmm;
+    std::unordered_map<ggml_backend_buffer_t, uint64_t> cvmm_shrinks; // per buffer: llama_kv_elastic_shrinks() last seen
+
+    bool compute_vmm_resolve(ggml_backend_buffer_type_t buft);
+    static ggml_backend_buffer_t compute_vmm_alloc(ggml_backend_buffer_type_t buft, size_t size, void * user_data);
+    static bool                  compute_vmm_map  (ggml_backend_buffer_t buf, size_t size, void * user_data);
+
     // layer-major prefill helpers, see decode()
     // whether the batch qualifies, allocating the carry and staging buffers on first use
     bool lm_prepare(uint32_t n_tokens_all);

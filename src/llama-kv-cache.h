@@ -28,6 +28,9 @@ struct llama_kv_elastic_scope {
     bool prev;
 };
 
+// counts the times an elastic kv cache gave memory back; the elastic compute buffers trim themselves when it changes
+uint64_t llama_kv_elastic_shrinks();
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {

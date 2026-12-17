@@ -778,6 +778,9 @@ void llama_context::sched_new(const sched_params & params) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+    if (cparams.kv_elastic && !model.no_alloc()) {
+        ggml_backend_sched_set_alloc_hooks(sched.get(), compute_vmm_alloc, compute_vmm_map, this);
+    }
 
     sched_params_cur = params;
 }
@@ -3855,6 +3858,94 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
     LLAMA_LOG_INFO("%s: graph reallocation: nodes = %d (changed = %d), splits = %d, n_same = %d, n_diff = %d\n",
             __func__, ggml_graph_n_nodes(gf), graph_size_changed, ggml_backend_sched_get_n_splits(sched),
             lctx->n_reallocs_same, lctx->n_reallocs_diff);
+}
+
+bool llama_context::compute_vmm_resolve(ggml_backend_buffer_type_t buft) {
+    if (cvmm.gran != nullptr) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return false;
+    }
+    compute_vmm_fns f;
+    f.gran     = (size_t (*)(ggml_backend_buffer_type_t))                        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_granularity");
+    f.alloc    = (ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_alloc");
+    f.map      = (bool (*)(ggml_backend_buffer_t, size_t, size_t))               ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_map");
+    f.unmap    = (void (*)(ggml_backend_buffer_t, size_t, size_t))               ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_unmap");
+    f.mapped   = (size_t (*)(ggml_backend_buffer_t))                             ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_mapped");
+    f.reserved = (size_t (*)(ggml_backend_buffer_t))                             ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_reserved");
+    if (!f.gran || !f.alloc || !f.map || !f.unmap || !f.mapped || !f.reserved) {
+        return false;
+    }
+    cvmm = f;
+    return true;
+}
+
+ggml_backend_buffer_t llama_context::compute_vmm_alloc(ggml_backend_buffer_type_t buft, size_t size, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    if (!lctx->compute_vmm_resolve(buft) || lctx->cvmm.gran(buft) == 0) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buf = lctx->cvmm.alloc(buft, size);
+    if (buf != nullptr) {
+        LLAMA_LOG_INFO("%s: elastic compute buffer: %.2f MiB of address space reserved on %s, memory mapped up to the peak of the graphs run\n",
+                __func__, size/1024.0/1024.0, ggml_backend_buft_name(buft));
+    }
+    return buf;
+}
+
+bool llama_context::compute_vmm_map(ggml_backend_buffer_t buf, size_t size, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    const auto & f = lctx->cvmm;
+    const size_t reserved = f.reserved ? f.reserved(buf) : 0;
+    if (reserved == 0) {
+        return true;
+    }
+
+    // map in coarse steps: every n_kv step of 256 cells changes the peak a little
+    const size_t step = 16ull*1024*1024;
+    const size_t need = std::min(reserved, GGML_PAD(size, step));
+    const size_t mapped = f.mapped(buf); // always the prefix [0, mapped)
+
+    // the memory above the peak stays mapped until the kv cache gives memory back: the next prompt likely needs it again
+    const uint64_t shrinks = llama_kv_elastic_shrinks();
+    auto [it, fresh] = lctx->cvmm_shrinks.try_emplace(buf, shrinks);
+    if (!fresh && it->second != shrinks) {
+        it->second = shrinks;
+        if (mapped > need) {
+            f.unmap(buf, need, reserved - need);
+            LLAMA_LOG_INFO("%s: elastic compute buffer %.2f -> %.2f MiB mapped\n", __func__, mapped/1024.0/1024.0, f.mapped(buf)/1024.0/1024.0);
+            return true;
+        }
+    }
+    if (mapped >= need) {
+        return true;
+    }
+
+    // an elastic MoE cache on the same device gives memory back first, keeping a margin free for the pools
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    const size_t bytes  = need - mapped;
+    const size_t margin = 256ull*1024*1024;
+    size_t free  = 0;
+    size_t total = 0;
+    if (dev) {
+        ggml_backend_dev_memory(dev, &free, &total);
+        if (free < bytes + margin) {
+            llama_moe_cache_reclaim(buft, bytes + margin - free);
+        }
+    }
+    if (!f.map(buf, 0, need)) {
+        // the free memory estimate may be off (other processes, allocation granularity): reclaim all of it once more
+        if (llama_moe_cache_reclaim(buft, bytes + margin) == 0 || !f.map(buf, 0, need)) {
+            LLAMA_LOG_ERROR("%s: failed to map %.2f MiB of the elastic compute buffer, %.2f MiB mapped\n", __func__, need/1024.0/1024.0, mapped/1024.0/1024.0);
+            return false;
+        }
+    }
+    LLAMA_LOG_INFO("%s: elastic compute buffer %.2f -> %.2f MiB mapped\n", __func__, mapped/1024.0/1024.0, f.mapped(buf)/1024.0/1024.0);
+    return true;
 }
 
 ggml_status llama_context::graph_compute(

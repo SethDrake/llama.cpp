@@ -419,7 +419,8 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
     return size;
 }
 
-static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage) {
+static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage,
+        ggml_gallocr_alloc_fn alloc_fn, void * alloc_ud) {
     struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
     if (buf == NULL) {
         return NULL;
@@ -427,7 +428,10 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
 
     for (int n = 0; n < talloc->n_chunks; n++) {
         size_t chunk_size = talloc->chunks[n]->max_size;
-        buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
+        buf->chunks[n] = alloc_fn != NULL && chunk_size > 0 ? alloc_fn(buft, chunk_size, alloc_ud) : NULL;
+        if (buf->chunks[n] == NULL) {
+            buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
+        }
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);
             return NULL;
@@ -491,6 +495,10 @@ struct ggml_gallocr {
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+
+    ggml_gallocr_alloc_fn alloc_fn; // ggml_gallocr_set_hooks
+    ggml_gallocr_map_fn   map_fn;
+    void *                hooks_ud;
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -934,7 +942,8 @@ static bool ggml_gallocr_reserve_n_impl(
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
             } else {
-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE,
+                        galloc->alloc_fn, galloc->hooks_ud);
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;
@@ -1071,6 +1080,22 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
         }
     }
 
+    // back the peak of the current plan with memory; a buffer shared by several ids is mapped once, mapping again is a no-op
+    if (galloc->map_fn != NULL) {
+        for (int i = 0; i < galloc->n_buffers; i++) {
+            struct vbuffer * buf = galloc->buffers[i];
+            if (buf == NULL) {
+                continue;
+            }
+            for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks && buf->chunks[c] != NULL; c++) {
+                if (!galloc->map_fn(buf->chunks[c], ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c), galloc->hooks_ud)) {
+                    GGML_LOG_ERROR("%s: failed to map the memory of the %s buffer\n", __func__, ggml_backend_buft_name(galloc->bufts[i]));
+                    return false;
+                }
+            }
+        }
+    }
+
     // allocate the graph tensors from the previous assignments
     // leafs
     for (int i = 0; i < graph->n_leafs; i++) {
@@ -1111,6 +1136,12 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     }
 
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
+}
+
+void ggml_gallocr_set_hooks(ggml_gallocr_t galloc, ggml_gallocr_alloc_fn alloc_fn, ggml_gallocr_map_fn map_fn, void * user_data) {
+    galloc->alloc_fn = alloc_fn;
+    galloc->map_fn   = map_fn;
+    galloc->hooks_ud = user_data;
 }
 
 // utils

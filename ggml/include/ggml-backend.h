@@ -397,6 +397,9 @@ extern "C" {
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
+    // Set the allocation hooks of the compute buffers, see ggml_gallocr_set_hooks; call before the first reserve
+    GGML_API void                 ggml_backend_sched_set_alloc_hooks(ggml_backend_sched_t sched, ggml_gallocr_alloc_fn alloc_fn, ggml_gallocr_map_fn map_fn, void * user_data);
+
     //
     // Meta backend
     //

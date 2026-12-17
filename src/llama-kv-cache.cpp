@@ -7,6 +7,7 @@
 #include "llama-moe-cache.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -71,6 +72,12 @@ llama_kv_elastic_scope::llama_kv_elastic_scope(bool on) : prev(g_kv_elastic) {
 
 llama_kv_elastic_scope::~llama_kv_elastic_scope() {
     g_kv_elastic = prev;
+}
+
+static std::atomic<uint64_t> g_kv_elastic_shrinks{0};
+
+uint64_t llama_kv_elastic_shrinks() {
+    return g_kv_elastic_shrinks.load(std::memory_order_relaxed);
 }
 
 // the cells are mapped in steps of this many, and given back only when a step more than needed is free
@@ -1367,6 +1374,7 @@ bool llama_kv_cache::elastic_resize(uint32_t n_cells) {
         for (const auto & e : elastic_tensors) {
             elastic_unmap_fn(e.buf, e.offs + n_cells*e.row, e.slot - n_cells*e.row);
         }
+        g_kv_elastic_shrinks.fetch_add(1, std::memory_order_relaxed);
     }
 
     elastic_cells = n_cells;

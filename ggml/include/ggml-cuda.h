@@ -56,6 +56,8 @@ GGML_BACKEND_API bool                  ggml_backend_cuda_vmm_buffer_map  (ggml_b
 // unmaps the granules that lie fully inside [offset, offset + size), waits for the device first
 GGML_BACKEND_API void                  ggml_backend_cuda_vmm_buffer_unmap(ggml_backend_buffer_t buf, size_t offset, size_t size);
 GGML_BACKEND_API size_t                ggml_backend_cuda_vmm_buffer_mapped(ggml_backend_buffer_t buf); // bytes
+// the reserved bytes of a VMM buffer, 0 for any other buffer
+GGML_BACKEND_API size_t                ggml_backend_cuda_vmm_buffer_reserved(ggml_backend_buffer_t buf);
 
 // parameters of the internal op "llama_moe_cache_lookup" (see llama-moe-cache.cpp), passed by address in its op params:
 // the MoE cache looks up the slots of the selected experts on the device and copies the misses from pinned host memory
