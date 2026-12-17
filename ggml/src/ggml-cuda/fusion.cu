@@ -17,6 +17,7 @@
 #include "ssm-conv.cuh"
 #include "ssm-scan.cuh"
 #include "topk-moe.cuh"
+#include "scale.cuh"
 #include "unary.cuh"
 
 #include <cstring>
@@ -1129,6 +1130,65 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             ggml_are_same_shape(scale_in->src[0], scale_out)) {
             int out_nodes[] = { node_idx + 3 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
+    // silu(scale*x + bias), the hc_down activation of qwen4exp hc_mix; x may be a view with contiguous rows
+    std::initializer_list<enum ggml_op> scale_silu_ops = { GGML_OP_SCALE, GGML_OP_UNARY };
+
+    if (is_equal(scale_silu_ops, ops) && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SILU &&
+        ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 1 })) {
+        const ggml_tensor * scale = cgraph->nodes[node_idx];
+        const ggml_tensor * silu  = cgraph->nodes[node_idx + 1];
+
+        if (silu->src[0] == scale && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU &&
+            scale->src[0]->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32 && silu->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous_rows(scale->src[0]) && ggml_is_contiguous_rows(silu) &&
+            ggml_are_same_shape(scale->src[0], silu)) {
+            int out_nodes[] = { node_idx + 1 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
+    // a + b*sigmoid(g) with g broadcast over the rows, the gated shared expert of qwen4exp
+    std::initializer_list<enum ggml_op> sigmoid_mul_add_ops = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+
+    if (is_equal(sigmoid_mul_add_ops, ops) && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID &&
+        ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        const ggml_tensor * sigmoid = cgraph->nodes[node_idx];
+        const ggml_tensor * mul     = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * add     = cgraph->nodes[node_idx + 2];
+
+        if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID ||
+            (mul->src[0] == sigmoid) == (mul->src[1] == sigmoid) || (add->src[0] == mul) == (add->src[1] == mul)) {
+            return false;
+        }
+        const ggml_tensor * g = sigmoid->src[0];
+        const ggml_tensor * b = mul->src[0] == sigmoid ? mul->src[1] : mul->src[0];
+        const ggml_tensor * a = add->src[0] == mul     ? add->src[1] : add->src[0];
+
+        if (g->type == GGML_TYPE_F32 && sigmoid->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+            mul->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(b, add) && ggml_are_same_shape(a, add) && ggml_are_same_shape(mul, add) &&
+            (g->ne[0] == 1 || g->ne[0] == add->ne[0]) && g->ne[1] == add->ne[1] && ggml_nrows(add) == add->ne[1] &&
+            a->nb[0] == sizeof(float) && b->nb[0] == sizeof(float) && add->nb[0] == sizeof(float)) {
+            // every element is read and written by one thread, so a and b may be the output itself (the allocator
+            // runs MUL and ADD in place); any other overlap, including g, disables the fusion
+            auto overlaps = [](const ggml_tensor * x, const ggml_tensor * y) {
+                const char * x0 = (const char *) x->data;
+                const char * y0 = (const char *) y->data;
+                const char * x1 = x0 + ggml_backend_buft_get_alloc_size(x->buffer->buft, x);
+                const char * y1 = y0 + ggml_backend_buft_get_alloc_size(y->buffer->buft, y);
+                return x0 < y1 && y0 < x1;
+            };
+            auto same_layout = [&](const ggml_tensor * x) {
+                return x->data == add->data && x->nb[1] == add->nb[1];
+            };
+            return !overlaps(g, add) &&
+                   (!overlaps(a, add) || same_layout(a)) &&
+                   (!overlaps(b, add) || same_layout(b));
         }
         return false;
     }
@@ -2457,6 +2517,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_sigmoid_mul_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        return 2;
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
@@ -2472,6 +2537,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+        ggml_cuda_op_scale_silu(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        return 1;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {

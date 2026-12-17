@@ -382,9 +382,10 @@ llama_model_qwen4exp::graph::build_hc_mix(
         // one matmul for both: the hc_down rows, then the hc_inject rows
         const int64_t n_lo = w_down_inject->ne[1] - hc;
         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
-        // scale the combined rows before the split; both lo and inject use 1/hc
-        lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
+        // both halves use 1/hc: lo scales it here (the backends fuse it with the silu),
+        // inject stays raw and build_hc_combine scales it (fused into hc_post)
         lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
+        lo     = ggml_scale(ctx0, lo, 1.0f / (float) hc);
         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
         cb(inject, "hc_inject", il);
     } else {
@@ -420,7 +421,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     cb(mixed, "hc_mixed", il);
 
     if (!w_down_inject && w_inject) {
-        inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
+        inject = build_lora_mm(w_inject, xn);
         cb(inject, "hc_inject", il);
     }
 
@@ -435,8 +436,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
 
-    // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
-    ggml_tensor * w = ggml_sigmoid(ctx0, inject);
+    // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add;
+    // the raw inject is scaled by 1/hc here so the SCALE -> SIGMOID -> SCALE -> HC_POST chain fuses on CUDA
+    ggml_tensor * w = ggml_scale(ctx0, inject, 1.0f / (float) hc);
+    w = ggml_sigmoid(ctx0, w);
     w = ggml_scale(ctx0, w, 2.0f);
 
     ggml_tensor * cur = nullptr;

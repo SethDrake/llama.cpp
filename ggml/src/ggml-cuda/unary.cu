@@ -777,6 +777,50 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
     }
 }
 
+/* fused sigmoid + mul + add: dst = a + b*sigmoid(g), the gated shared expert of qwen4exp */
+
+// g is [1 or ne0, ne1]; the products and sums are rounded like the separate MUL and ADD kernels
+static __global__ void sigmoid_mul_add_f32(const float * g, const float * b, const float * a, float * dst,
+        const int64_t ne0, const int64_t k, const int64_t sg0, const int64_t sg1,
+        const int64_t sb1, const int64_t sa1, const int64_t sd1) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    if (i >= k) {
+        return;
+    }
+
+    const int64_t i0 = i % ne0;
+    const int64_t i1 = i / ne0;
+
+    const float s = op_sigmoid(g[i0*sg0 + i1*sg1]);
+    dst[i0 + i1*sd1] = __fadd_rn(a[i0 + i1*sa1], __fmul_rn(b[i0 + i1*sb1], s));
+}
+
+void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, ggml_tensor * sigmoid_node, ggml_tensor * mul_node, ggml_tensor * add_node) {
+    const ggml_tensor * g = sigmoid_node->src[0];
+    const ggml_tensor * b = mul_node->src[0] == sigmoid_node ? mul_node->src[1] : mul_node->src[0];
+    const ggml_tensor * a = add_node->src[0] == mul_node     ? add_node->src[1] : add_node->src[0];
+
+    GGML_ASSERT(g->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && add_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(a, add_node) && ggml_are_same_shape(b, add_node));
+    GGML_ASSERT(g->ne[0] == 1 || g->ne[0] == add_node->ne[0]);
+    GGML_ASSERT(g->ne[1] == add_node->ne[1] && ggml_nrows(add_node) == add_node->ne[1]);
+    GGML_ASSERT(a->nb[0] == sizeof(float) && b->nb[0] == sizeof(float) && add_node->nb[0] == sizeof(float));
+
+    const int64_t ne0 = add_node->ne[0];
+    const int64_t k   = ggml_nelements(add_node);
+    const int64_t sg0 = g->ne[0] == 1 ? 0 : (int64_t) (g->nb[0] / sizeof(float));
+
+    const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, ctx.stream());
+    ggml_cuda_kernel_launch(sigmoid_mul_add_f32, launch_params,
+            (const float *) g->data, (const float *) b->data, (const float *) a->data, (float *) add_node->data,
+            ne0, k, sg0, (int64_t) (g->nb[1] / sizeof(float)),
+            (int64_t) (b->nb[1] / sizeof(float)), (int64_t) (a->nb[1] / sizeof(float)), (int64_t) (add_node->nb[1] / sizeof(float)));
+}
+
 /* fused relu + sqr */
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {
