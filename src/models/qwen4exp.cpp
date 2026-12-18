@@ -844,7 +844,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
 
-// the largest ubatch for which QSA gathers the selected cells; LLAMA_QSA_GATHER=0 disables the gather
+// the largest ubatch for which QSA attention reads only the selected cells through a row list;
+// LLAMA_QSA_GATHER=0 disables it
 static int64_t qsa_gather_max_tokens() {
     static const int64_t n = [] {
         const char * env = getenv("LLAMA_QSA_GATHER");
@@ -1073,24 +1074,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
     if (rows) {
-        // one stream per token: each reads its own n_rows cells, gathered (and dequantized) from the cache
-        const int64_t n_rows = sel->ne[0];
-        const int64_t n_tok  = sel->ne[3];
-
-        const auto gather = [&](ggml_tensor * t) {
-            // a cell is one contiguous row of all its kv heads
-            GGML_ASSERT(t->ne[3] == 1 && t->nb[1] == ggml_row_size(t->type, t->ne[0]) && t->nb[2] >= t->nb[1]*t->ne[1]);
-            ggml_tensor * cells = ggml_view_2d(ctx0, t, t->ne[0]*t->ne[1], t->ne[2], t->nb[2], 0);
-            ggml_tensor * out   = ggml_get_rows(ctx0, cells, rows); // f32 [ne0*ne1, n_rows*n_tok]
-            return ggml_reshape_4d(ctx0, out, t->ne[0], t->ne[1], n_rows, n_tok);
-        };
-
-        k = gather(k);
-        v = gather(v);
-        cb(k, "k_qsa_rows", il);
-        cb(v, "v_qsa_rows", il);
-
-        ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+        // one stream per token, each reads its own n_rows cells through the row list: flash attention
+        // reads a quantized cache in place, with no gathered copy of the cells
+        ggml_tensor * kv_rows = ggml_reshape_2d(ctx0, rows, sel->ne[0], sel->ne[3]);
+        ggml_tensor * cur = build_attn_mha(q, k, v, sel, kv_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
         cb(cur, "kqv_out", il);
 
         if (inp->self_v_rot[il]) {
