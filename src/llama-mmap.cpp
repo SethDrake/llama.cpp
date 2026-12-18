@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <thread>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -1159,9 +1160,32 @@ void llama_prefetch(llama_memory_ranges mr) {
     for (const auto & range : mr) {
         entries.push_back({ const_cast<PVOID>(range.addr), (SIZE_T) range.size });
     }
-    if (!entries.empty() && !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
-        LLAMA_LOG_WARN("llama_prefetch: PrefetchVirtualMemory failed: %s\n",
-                llama_format_win_err(GetLastError()).c_str());
+    // one call takes about 70 ms for 8192 scattered pages (a PLE ubatch); parallel calls overlap it about 3x
+    // LLAMA_PREFETCH_THREADS overrides the thread count, 1 is a single call
+    static const size_t max_threads = [] {
+        const char * env = getenv("LLAMA_PREFETCH_THREADS");
+        return (size_t) std::max(1, env ? atoi(env) : 8);
+    }();
+    const size_t n_threads = std::min(max_threads, std::max<size_t>(1, entries.size() / 256));
+    auto prefetch = [&](size_t i0, size_t i1) {
+        if (!pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) (i1 - i0), entries.data() + i0, 0)) {
+            LLAMA_LOG_WARN("llama_prefetch: PrefetchVirtualMemory failed: %s\n",
+                    llama_format_win_err(GetLastError()).c_str());
+        }
+    };
+    if (n_threads <= 1) {
+        if (!entries.empty()) {
+            prefetch(0, entries.size());
+        }
+    } else {
+        std::vector<std::thread> threads;
+        const size_t step = (entries.size() + n_threads - 1) / n_threads;
+        for (size_t i0 = 0; i0 < entries.size(); i0 += step) {
+            threads.emplace_back(prefetch, i0, std::min(entries.size(), i0 + step));
+        }
+        for (auto & t : threads) {
+            t.join();
+        }
     }
 #else
     for (const auto & range : mr) {
