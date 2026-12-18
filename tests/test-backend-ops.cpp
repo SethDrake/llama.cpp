@@ -16371,6 +16371,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
 
+    // qwen4-35b-a3b experts (256, 8 used): down 512 -> 2048, gate/up 2048 -> 512, per-expert NVFP4 scales
+    for (int bs : {1}) {
+        for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_Q5_K}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, bs, 512, 0, false, false, type_a == GGML_TYPE_NVFP4 ? 1 : 0));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 512, bs, 2048, 0, false, false, type_a == GGML_TYPE_NVFP4 ? 1 : 0));
+        }
+    }
+
     // gpt-oss-20b
     for (int bs : {1, 4, 8, 512}) {
         for (ggml_type type_a : {GGML_TYPE_MXFP4}) {
