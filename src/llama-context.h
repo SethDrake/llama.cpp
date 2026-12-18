@@ -416,6 +416,8 @@ private:
             int32_t il;   // the layer whose experts the block holds
         };
         bool                ring = false;
+        // the batch runs the ring in two ranges of the lent MoE cache memory alone (no stage_buf), set per batch
+        bool                ring_cache = false;
         std::vector<arena>  arenas;
         std::vector<block>  blocks;
         int32_t             n_replaced = 0; // ranges staged again from scratch because the free memory was fragmented

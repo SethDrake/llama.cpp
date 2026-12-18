@@ -2148,7 +2148,7 @@ void llama_context::lm_stage(int32_t il_start, int32_t il_end) {
 
     lm.staged.clear();
 
-    if (!lm.ring) {
+    if (!lm.ring && !lm.ring_cache) {
         ggml_backend_buffer_t buf = lm.stage;
         // a lent elastic MoE cache buffer is only mapped up to its lent size
         const size_t buf_end = lm.stage_lent ? moe_cache->lent_size() : ggml_backend_buffer_get_size(buf);
@@ -2379,20 +2379,23 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
         }
     };
 
+    auto ring_reset = [&]() {
+        lm.blocks.clear();
+        lm.ahead.clear();
+        lm.n_replaced = 0;
+        ggml_reset(lm.stage_ctx.get());
+        ggml_reset(lm.stage_ctx_next.get());
+        lm.arenas.clear();
+    };
+    auto add_arena = [&](ggml_backend_buffer_t buf, size_t size) {
+        lm.arenas.push_back({ buf, (char *) ggml_backend_buffer_get_base(buf), size });
+    };
+
     if (lm.stage_buf) {
         lm.stage = lm.stage_buf.get();
 
         if (lm.ring) {
-            lm.blocks.clear();
-            lm.ahead.clear();
-            lm.n_replaced = 0;
-            ggml_reset(lm.stage_ctx.get());
-            ggml_reset(lm.stage_ctx_next.get());
-
-            auto add_arena = [&](ggml_backend_buffer_t buf, size_t size) {
-                lm.arenas.push_back({ buf, (char *) ggml_backend_buffer_get_base(buf), size });
-            };
-            lm.arenas.clear();
+            ring_reset();
             add_arena(lm.stage, ggml_backend_buffer_get_size(lm.stage));
 
             // lm_end() synchronizes and resets the cache once the last range is computed;
@@ -2405,7 +2408,21 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
         }
     } else {
         // lm_end() synchronizes and resets the cache once the last range is computed
-        lm.stage = moe_cache->lend(lm.stage_buft, lm.stage_size);
+        // if the cache memory holds two ranges, the next range uploads to the second while the current one computes
+        // (only two: lm_end() restores the cache memory the ring used); LLAMA_LM_RING=0 turns this off
+        const char * env = getenv("LLAMA_LM_RING");
+        if (env == nullptr || atoi(env) != 0) {
+            lm.stage = moe_cache->lend(lm.stage_buft, 2*lm.stage_size);
+            if (lm.stage) {
+                lm.stage_lent = true;
+                lm.ring_cache = true;
+                ring_reset();
+                add_arena(lm.stage, std::min(moe_cache->lent_size(), 2*lm.stage_size));
+            }
+        }
+        if (!lm.stage) {
+            lm.stage = moe_cache->lend(lm.stage_buft, lm.stage_size);
+        }
         lm.stage_lent = lm.stage != nullptr;
         if (!lm.stage) {
             // an elastic MoE cache may be unable to map the range (VRAM taken by other processes)
@@ -2533,10 +2550,11 @@ void llama_context::lm_end() {
     if (lm.stage_lent) {
         // the staged experts are overwritten: the graphs that read them must be complete
         ggml_backend_sched_synchronize(sched.get());
-        // the ring may use all of the cache memory, the stage only its start
-        moe_cache->reset(lm.ring ? SIZE_MAX : lm.stage_size);
+        // the ring may use all of the cache memory, the ring in the cache two ranges at its start, the stage one
+        moe_cache->reset(lm.ring ? SIZE_MAX : lm.ring_cache ? 2*lm.stage_size : lm.stage_size);
         lm.stage_lent = false;
     }
+    lm.ring_cache = false;
     if (lm.stage_fallback) {
         // the next batch tries the MoE cache memory again
         ggml_backend_sched_synchronize(sched.get());
