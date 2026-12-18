@@ -3347,6 +3347,10 @@ static bool moe_fuse_match(const struct ggml_cgraph * cgraph, int node_n,
         // the swiglu chunks must keep the vector lanes of the unfused op
         return false;
     }
+    if (gate->src[4] != NULL || up->src[4] != NULL || down->src[4] != NULL) {
+        // input scales are left to the unfused ops
+        return false;
+    }
 
     const enum ggml_type vdt_gu = type_traits_cpu[gate->src[0]->type].vec_dot_type;
     const enum ggml_type vdt_dn = type_traits_cpu[down->src[0]->type].vec_dot_type;
@@ -3360,6 +3364,15 @@ static bool moe_fuse_match(const struct ggml_cgraph * cgraph, int node_n,
     *glu_out  = glu;
     *down_out = down;
     return true;
+}
+
+// the weight scale (src[3]) of a MUL_MAT_ID for expert e and output row r, as ggml_compute_forward_mul_mat_id_scale applies it
+static inline float moe_fuse_scale(const struct ggml_tensor * mm, int32_t e, int64_t r) {
+    const struct ggml_tensor * s = mm->src[3];
+    if (s->ne[0] == mm->ne[0] && s->ne[1] == mm->src[0]->ne[2]) {
+        return *(const float *) ((const char *) s->data + e*s->nb[1] + r*s->nb[0]);
+    }
+    return *(const float *) ((const char *) s->data + (ggml_nelements(s) == mm->src[0]->ne[2] ? e*s->nb[0] : 0));
 }
 
 static size_t moe_fuse_wsize(const struct ggml_tensor * gate, const struct ggml_tensor * down, int nth) {
@@ -3506,6 +3519,19 @@ static void ggml_compute_forward_moe_fused(
                     dot_u((int) n_in, &utmp[c][r], 0, u_row, 0, cols[c], 0, 1);
                 }
             }
+            // the weight scales multiply the matmul results before the swiglu, like in the unfused ops
+            for (int k = 0; k < 2; ++k) {
+                const struct ggml_tensor * mm = k == 0 ? gate : up;
+                if (mm->src[3] == NULL) {
+                    continue;
+                }
+                for (int r = 0; r < MOE_FUSE_UP_CHUNK; ++r) {
+                    const float sc = moe_fuse_scale(mm, gr->expert, r0 + r);
+                    for (int c = 0; c < nc; ++c) {
+                        (k == 0 ? gtmp : utmp)[c][r] *= sc;
+                    }
+                }
+            }
             for (int c = 0; c < nc; ++c) {
                 float * h = (float *) ((char *) glu->data + gr->slot[c]*glu->nb[1] + gr->tok[c]*glu->nb[2]);
                 ggml_vec_swiglu_f32(MOE_FUSE_UP_CHUNK, h + r0, gtmp[c], utmp[c]);
@@ -3559,6 +3585,14 @@ static void ggml_compute_forward_moe_fused(
 #endif
                 for (int c = 0; c < nc; ++c) {
                     dot_d((int) n_ff, &dst[c][r], 0, d_row, 0, cols[c], 0, 1);
+                }
+            }
+            if (down->src[3] != NULL) {
+                for (int64_t r = r0; r < r1; ++r) {
+                    const float sc = moe_fuse_scale(down, gr->expert, r);
+                    for (int c = 0; c < nc; ++c) {
+                        dst[c][r] *= sc;
+                    }
                 }
             }
         }
