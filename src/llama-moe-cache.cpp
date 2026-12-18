@@ -2503,11 +2503,16 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
 
-    // the views of the cached experts go into the graph before their matmuls: a view between the gate and up matmuls
-    // would keep the backends from fusing them with the GLU (fusion matches consecutive nodes)
+    // the views of the cached experts and of their scales go into the graph before their matmuls: a view between the gate
+    // and up matmuls would keep the backends from fusing them with the GLU (fusion matches consecutive nodes)
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
         if (w != nullptr) {
             ggml_build_forward_expand(g.gf, pimpl->get_experts(w));
+            for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                if (ggml_tensor * s = pimpl->get_scales(w, (llama_moe_cache_scale) k)) {
+                    ggml_build_forward_expand(g.gf, s);
+                }
+            }
         }
     }
 
