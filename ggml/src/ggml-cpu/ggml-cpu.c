@@ -3283,8 +3283,9 @@ struct ggml_cplan ggml_graph_plan(
 // Fused MoE expert chain: MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU(swiglu, split) + MUL_MAT_ID(down).
 // The threads take (expert, row chunk) tasks from a shared counter: first the gate and up rows with the
 // swiglu, then the down rows, with one barrier between the two phases instead of one or two per op.
-// The kernels, the quantization and the swiglu are the same as in the unfused ops, so the results are
-// bit-identical. GGML_MOE_FUSE=0 disables it.
+// With one token per expert the kernels, the quantization and the swiglu are the same as in the unfused ops,
+// so the results are bit-identical; with several, the unfused ops may take other kernels (tiled), which round
+// differently. The weight scales are applied like in the unfused ops. GGML_MOE_FUSE=0 disables it.
 
 #define MOE_FUSE_UP_CHUNK   64
 #define MOE_FUSE_DOWN_CHUNK 256
