@@ -16379,6 +16379,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // qwen4-35b-a3b small-K mat-vecs: hc up 256 -> 8192, inject 8192 -> 260, shared expert, plus a large reference
+    {
+        struct small_k_case { ggml_type type; int64_t m; int64_t k; };
+        for (const small_k_case & c : std::initializer_list<small_k_case>{
+                {GGML_TYPE_NVFP4, 8192, 256}, {GGML_TYPE_Q8_0, 8192, 256}, {GGML_TYPE_NVFP4, 512, 2048}, {GGML_TYPE_Q5_K, 2048, 512},
+                {GGML_TYPE_Q8_0, 260, 8192}, {GGML_TYPE_Q5_K, 260, 8192}, {GGML_TYPE_Q8_0, 12288, 2048}}) {
+            test_cases.emplace_back(new test_mul_mat(c.type, GGML_TYPE_F32, c.m, 1, c.k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0,
+                                                     true, c.type == GGML_TYPE_NVFP4 ? 1 : 0));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_NVFP4, GGML_TYPE_F32, 256, 8, false, 512, 1, 2048));
+    }
+
     // gpt-oss-20b
     for (int bs : {1, 4, 8, 512}) {
         for (ggml_type type_a : {GGML_TYPE_MXFP4}) {
