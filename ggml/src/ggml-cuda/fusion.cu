@@ -2056,6 +2056,73 @@ static int ggml_cuda_try_fuse_rms_norm_mul_mmvq(ggml_backend_cuda_context * cuda
     return j - i;
 }
 
+// SCALE -> SILU -> [reshape/view nodes] -> MUL_MAT on one column via MMVQ: the activation kernel also writes the
+// matmul input as q8_1, which saves the separate quantize launch (the hc_down activation of qwen4exp before hc_up)
+static int ggml_cuda_try_fuse_scale_silu_mmvq(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 2 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty() ||
+            !ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+        return 0;
+    }
+    ggml_tensor * scale = cgraph->nodes[i];
+    ggml_tensor * silu  = cgraph->nodes[i + 1];
+    if (ggml_nrows(silu) != 1 || !ggml_is_contiguous(scale->src[0]) || !ggml_is_contiguous(silu)) {
+        return 0;
+    }
+
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    // a quantized vector matmul that reads exactly the silu output; an NVFP4 per-tensor weight scale
+    // is folded into the mmvq epilogue, as the plain matmul does
+    auto is_consumer = [&](const ggml_tensor * mm) {
+        if (mm->op != GGML_OP_MUL_MAT || mm->src[0]->type == GGML_TYPE_PTQ1_0 || !ggml_is_quantized(mm->src[0]->type)) {
+            return false;
+        }
+        const ggml_tensor * w_scale = ggml_get_src_scale(mm, 0);
+        if (w_scale && (mm->src[0]->type != GGML_TYPE_NVFP4 || ggml_nelements(w_scale) != 1)) {
+            return false;
+        }
+        const ggml_tensor * src1 = mm->src[1];
+        if (src1->data != silu->data || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
+                src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || src1->ne[0] % QK8_1 != 0 ||
+                ggml_nelements(src1) != ggml_nelements(silu)) {
+            return false;
+        }
+        return ggml_cuda_should_use_mmvq(mm->src[0]->type, cc, 1) && ggml_cuda_should_fuse_mul_mat_vec_q(mm) &&
+               !ggml_cuda_should_use_mmq_few(mm->src[0], src1, nullptr, mm, cc);
+    };
+    const size_t q8_size = GGML_PAD(silu->ne[0], MATRIX_ROW_PADDING) * sizeof(block_q8_1) / QK8_1;
+
+    int j = i + 2;
+    while (j < cgraph->n_nodes && j < i + 6 &&
+           (cgraph->nodes[j]->op == GGML_OP_RESHAPE || cgraph->nodes[j]->op == GGML_OP_VIEW)) {
+        ++j;
+    }
+    if (j < cgraph->n_nodes && is_consumer(cgraph->nodes[j])) {
+        ggml_tensor * mm = cgraph->nodes[j];
+        ggml_cuda_mm_fusion_args_host fusion{};
+        fusion.x_scale = ggml_get_src_scale(mm, 0);
+        ggml_cuda_pool_alloc<char> q8(cuda_ctx->pool(), q8_size);
+        ggml_cuda_op_scale_silu_q8_1(*cuda_ctx, scale, silu, q8.get());
+        ggml_cuda_mul_mat_vec_q(*cuda_ctx, mm->src[0], mm->src[1], nullptr, mm, fusion.x_scale ? &fusion : nullptr, q8.get());
+        return j - i;
+    }
+
+    // the matmul comes later: leave the q8_1 rows in a reuse slot keyed like the one mmvq would fill
+    if (!cuda_ctx->q8_1_reuse_on || cuda_ctx->curr_stream_no != 0 ||
+            q8_size > ggml_backend_cuda_context::Q8_1_REUSE_SLOT_BYTES) {
+        return 0;
+    }
+    for (int k = i + 2; k < cgraph->n_nodes && k < i + 32; ++k) {
+        const ggml_tensor * mm = cgraph->nodes[k];
+        if (!is_consumer(mm)) {
+            continue;
+        }
+        char * q8 = cuda_ctx->q8_1_reuse_claim(silu, mm->src[1], mm->src[1]->ne[0], 1);
+        ggml_cuda_op_scale_silu_q8_1(*cuda_ctx, scale, silu, q8);
+        return 1;
+    }
+    return 0;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -2583,6 +2650,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
+    }
+
+    if (int n = ggml_cuda_try_fuse_scale_silu_mmvq(cuda_ctx, cgraph, i)) {
+        return n;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {

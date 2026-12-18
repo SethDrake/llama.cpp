@@ -1017,6 +1017,29 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         }
 #endif
     }
+    if (q8_1_reuse_buf != nullptr) {
+        CUDA_CHECK(cudaFree(q8_1_reuse_buf));
+    }
+}
+
+void ggml_backend_cuda_context::q8_1_reuse_reset(bool enable) {
+    // GGML_CUDA_Q8_1_REUSE=0 quantizes every MMVQ input again
+    static const bool disabled = [] {
+        const char * v = getenv("GGML_CUDA_Q8_1_REUSE");
+        return v != nullptr && strcmp(v, "0") == 0;
+    }();
+    for (q8_1_reuse_slot & s : q8_1_reuse) {
+        s = q8_1_reuse_slot();
+    }
+    q8_1_reuse_next = 0;
+    if (enable && !disabled && q8_1_reuse_buf == nullptr) {
+        // a one-time allocation; relaxed stream capture allows it
+        if (cudaMalloc((void **) &q8_1_reuse_buf, Q8_1_REUSE_SLOTS*Q8_1_REUSE_SLOT_BYTES) != cudaSuccess) {
+            (void) cudaGetLastError();
+            q8_1_reuse_buf = nullptr;
+        }
+    }
+    q8_1_reuse_on = enable && !disabled && q8_1_reuse_buf != nullptr;
 }
 
 
@@ -3634,6 +3657,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            // q8_1 reuse needs one stream: a slot is filled and read in node order
+            cuda_ctx->q8_1_reuse_reset(!should_launch_concurrent_events);
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -3685,9 +3711,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                cuda_ctx->q8_1_reuse_invalidate(node);
+
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
+                    // the fused nodes wrote their outputs too
+                    for (int k = i + 1; k <= i + nodes_to_skip; ++k) {
+                        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
+                            cuda_ctx->q8_1_reuse_invalidate(cgraph->nodes[k]);
+                        }
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",

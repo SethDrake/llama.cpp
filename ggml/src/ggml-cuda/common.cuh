@@ -1522,6 +1522,56 @@ struct ggml_backend_cuda_context {
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
 
+    // q8_1 copies of recent MMVQ inputs (see ggml_cuda_mul_mat_vec_q). Within one graph evaluation the attention
+    // projections and the routed and shared experts read one activation, so a later MMVQ call reuses the copy
+    // instead of quantizing the same input again. A slot is dropped once any node writes over the rows it was made from.
+    struct q8_1_reuse_slot {
+        const ggml_tensor * producer = nullptr; // first non-view node behind src1
+        const char *        data     = nullptr;
+        size_t              nbytes   = 0;       // span of src1 read by the quantizer
+        int64_t             ne10     = 0;
+        int64_t             nrows    = 0;
+        size_t              nb1      = 0;
+        ggml_type           type     = GGML_TYPE_COUNT;
+    };
+    static constexpr int    Q8_1_REUSE_SLOTS      = 4;
+    static constexpr size_t Q8_1_REUSE_SLOT_BYTES = 256*1024;
+    char *          q8_1_reuse_buf  = nullptr;
+    q8_1_reuse_slot q8_1_reuse[Q8_1_REUSE_SLOTS];
+    int             q8_1_reuse_next = 0;
+    bool            q8_1_reuse_on   = false;
+
+    // called at the start of each graph pass: clears the slots, enables reuse when requested and the buffer exists
+    void q8_1_reuse_reset(bool enable);
+    // takes the next slot round-robin for the rows of src1 (made by producer) and returns its buffer
+    char * q8_1_reuse_claim(const ggml_tensor * producer, const ggml_tensor * src1, int64_t ne10, int64_t nrows) {
+        const int k = q8_1_reuse_next;
+        q8_1_reuse_next = (k + 1) % Q8_1_REUSE_SLOTS;
+        q8_1_reuse_slot & s = q8_1_reuse[k];
+        s.producer = producer;
+        s.data     = (const char *) src1->data;
+        s.nbytes   = (nrows - 1)*src1->nb[1] + ne10*ggml_type_size(src1->type);
+        s.ne10     = ne10;
+        s.nrows    = nrows;
+        s.nb1      = src1->nb[1];
+        s.type     = src1->type;
+        return q8_1_reuse_buf + k*Q8_1_REUSE_SLOT_BYTES;
+    }
+    // called before a node writes its output: drops the slots whose source rows overlap it
+    // a node runs once per pass, so a slot a fused kernel filled from the node's own output stays valid
+    void q8_1_reuse_invalidate(const ggml_tensor * written) {
+        if (!q8_1_reuse_on || written->data == nullptr) {
+            return;
+        }
+        const char * b = (const char *) written->data;
+        const char * e = b + ggml_nbytes(written);
+        for (q8_1_reuse_slot & s : q8_1_reuse) {
+            if (s.producer != nullptr && s.producer != written && s.data < e && b < s.data + s.nbytes) {
+                s = q8_1_reuse_slot();
+            }
+        }
+    }
+
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {

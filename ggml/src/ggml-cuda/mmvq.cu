@@ -1790,6 +1790,40 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+// see ggml_backend_cuda_context::q8_1_reuse: returns the q8_1 copy of src1 made by an earlier MMVQ call of this graph
+// pass, or nullptr with *fill set to the slot to quantize into (nullptr: src1 is not cached, use a pool buffer)
+static const void * mmvq_q8_1_reuse_lookup(ggml_backend_cuda_context & ctx, const ggml_tensor * src1,
+        const int64_t ne10, const int64_t nrows, const size_t q8_size, char ** fill) {
+    *fill = nullptr;
+    // stack slices made by the MUL_MAT_ID fallback have no op; only graph tensors are cached
+    if (!ctx.q8_1_reuse_on || ctx.curr_stream_no != 0 || q8_size > ggml_backend_cuda_context::Q8_1_REUSE_SLOT_BYTES ||
+            src1->op == GGML_OP_NONE) {
+        return nullptr;
+    }
+    // rows must follow each other at nb1, so (data, nb1, rows) fully describes what the quantizer reads
+    const size_t ts = ggml_type_size(src1->type);
+    if (src1->nb[0] != ts || src1->nb[2] != src1->ne[1]*src1->nb[1] || src1->nb[3] != src1->ne[2]*src1->nb[2]) {
+        return nullptr;
+    }
+    const ggml_tensor * producer = src1;
+    while (producer->src[0] != nullptr && (producer->op == GGML_OP_RESHAPE || producer->op == GGML_OP_VIEW ||
+            producer->op == GGML_OP_PERMUTE || producer->op == GGML_OP_TRANSPOSE)) {
+        producer = producer->src[0];
+    }
+    if (producer->op == GGML_OP_NONE) {
+        return nullptr;
+    }
+    for (int k = 0; k < ggml_backend_cuda_context::Q8_1_REUSE_SLOTS; ++k) {
+        const ggml_backend_cuda_context::q8_1_reuse_slot & s = ctx.q8_1_reuse[k];
+        if (s.producer == producer && s.data == (const char *) src1->data && s.ne10 == ne10 && s.nrows == nrows &&
+                s.nb1 == src1->nb[1] && s.type == src1->type) {
+            return ctx.q8_1_reuse_buf + k*ggml_backend_cuda_context::Q8_1_REUSE_SLOT_BYTES;
+        }
+    }
+    *fill = ctx.q8_1_reuse_claim(producer, src1, ne10, nrows);
+    return nullptr;
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion, const void * src1_q8_1_pre) {
@@ -1911,11 +1945,17 @@ void ggml_cuda_mul_mat_vec_q(
 
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     if (!src1_q8_1_pre) {
-        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-        const int64_t s11 = src1->nb[1] / ts_src1;
-        const int64_t s12 = src1->nb[2] / ts_src1;
-        const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        const size_t q8_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+        char * fill = nullptr;
+        src1_q8_1_pre = mmvq_q8_1_reuse_lookup(ctx, src1, ne10, ne11*ne12*ne13, q8_size, &fill);
+        if (!src1_q8_1_pre) {
+            char * out = fill ? fill : src1_q8_1.alloc(q8_size);
+            const int64_t s11 = src1->nb[1] / ts_src1;
+            const int64_t s12 = src1->nb[2] / ts_src1;
+            const int64_t s13 = src1->nb[3] / ts_src1;
+            quantize_row_q8_1_cuda(src1->data, src1->type, out, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+            src1_q8_1_pre = out;
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;

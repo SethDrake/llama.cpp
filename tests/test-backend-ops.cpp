@@ -9459,6 +9459,59 @@ struct test_mul_mat_8bit_default : public test_mul_mat {
     }
 };
 
+// one-column mat-muls that read one activation (CUDA reuses its q8_1 copy) and a SCALE -> SILU chain on a view of a
+// mat-mul output feeding another mat-mul (CUDA writes the q8_1 copy in the activation kernel), as in the qwen4exp
+// hyper-connection mix: out = a1*h + a2*h + a4*silu(s*(a1*h)[0:k2])
+struct test_mul_mat_q8_reuse : public test_case {
+    const ggml_type type;
+    const int64_t k;
+    const int64_t k2;
+    const bool deferred; // other nodes, including a matmul, run between the silu and its matmul
+    const bool scaled;   // the matmul after the silu has a per-tensor weight scale
+
+    test_mul_mat_q8_reuse(ggml_type type, int64_t k, int64_t k2, bool deferred, bool scaled = false)
+        : type(type), k(k), k2(k2), deferred(deferred), scaled(scaled) {}
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, k, k2, deferred, scaled);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_Q8_REUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        // a scaled type (NVFP4) needs a scale on every matmul, so only the one after the silu uses it
+        const ggml_type type12 = scaled ? GGML_TYPE_Q8_0 : type;
+        ggml_tensor * a1 = ggml_new_tensor_2d(ctx, type12, k, k);
+        ggml_tensor * a2 = ggml_new_tensor_2d(ctx, type12, k, k);
+        ggml_tensor * a4 = ggml_new_tensor_2d(ctx, type, k2, k);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * h   = ggml_scale(ctx, x, 0.5f);
+        ggml_tensor * mm1 = ggml_mul_mat(ctx, a1, h);
+        ggml_tensor * lo  = ggml_view_2d(ctx, mm1, k2, 1, mm1->nb[1], 0);
+        lo = ggml_silu(ctx, ggml_scale(ctx, lo, 0.25f));
+        // the sum pulls the silu ahead of mm2, so mm4 is not the next node after it
+        ggml_tensor * first = deferred ? ggml_add(ctx, mm1, ggml_sum(ctx, lo)) : mm1;
+        ggml_tensor * mm2 = ggml_mul_mat(ctx, a2, h);
+        ggml_tensor * mm4 = scaled ? ggml_mul_mat_ext(ctx, a4, lo, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1), nullptr)
+                                   : ggml_mul_mat(ctx, a4, lo);
+
+        ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, first, mm2), mm4);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 enum mul_mat_add_mode {
     MUL_MAT_ADD_MM_RES,     // mm + res
     MUL_MAT_ADD_RES_MM,     // res + mm
@@ -15605,6 +15658,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (bool with_bias : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_F8_E4M3, GGML_GLU_OP_SWIGLU, 16, 32, 256,
             false, 1, 1, false, with_bias, false, true, {1, 1}));
+    }
+
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {
+        for (bool deferred : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_q8_reuse(type, 512, 256, deferred));
+            test_cases.emplace_back(new test_mul_mat_q8_reuse(type, 1024, 512, deferred));
+        }
+    }
+    for (bool deferred : {false, true}) {
+        test_cases.emplace_back(new test_mul_mat_q8_reuse(GGML_TYPE_NVFP4, 512, 256, deferred, true));
+        test_cases.emplace_back(new test_mul_mat_q8_reuse(GGML_TYPE_NVFP4, 1024, 512, deferred, true));
     }
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_F8_E4M3, GGML_GLU_OP_SWIGLU, 16, 32, 256,
         false, 1, 1, false, false, false, true, {2, 1}));
