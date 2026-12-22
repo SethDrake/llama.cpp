@@ -64,6 +64,17 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
     }
 }
 
+// if constexpr keeps the NVFP4 vdr specialization out of other types' kernels: nvcc 13.4 with MSVC
+// rejects a ternary that names an otherwise uninstantiated template in a constant expression
+template <ggml_type type, int vdr>
+static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda_vdr() {
+    if constexpr (type == GGML_TYPE_NVFP4) {
+        return vec_dot_nvfp4_q8_1_vdr<vdr>;
+    } else {
+        return get_vec_dot_q_cuda(type);
+    }
+}
+
 static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q1_0:    return VDR_Q1_0_Q8_1_MMVQ;
@@ -744,7 +755,7 @@ static __global__ void mul_mat_vec_q(
     constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = narrow ? vec_dot_nvfp4_q8_1_vdr<2> : get_vec_dot_q_cuda(type);
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda_vdr<type, vdr>();
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
     const     int row0 = rows_per_cuda_block*blockIdx.x;
@@ -1033,7 +1044,7 @@ static __global__ void mul_mat_vec_q_rows(
     static_assert(tpr <= warp_size && blocks_per_iter >= 1, "a row group must cover at least one quant block");
     static_assert(type == GGML_TYPE_NVFP4 || vdr == get_vdr_mmvq(type), "only NVFP4 has a vdr variant");
 
-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = type == GGML_TYPE_NVFP4 ? vec_dot_nvfp4_q8_1_vdr<vdr> : get_vec_dot_q_cuda(type);
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda_vdr<type, vdr>();
 
     const int      tid  = warp_size*threadIdx.y + threadIdx.x;
     const int      lane = tid % tpr;
