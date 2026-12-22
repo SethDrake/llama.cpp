@@ -12,7 +12,7 @@ When the experts of MoE layers stay in host memory (`-cmoe`, `-ncmoe`, `-ot`), t
 | `--moe-cache-device-lookup` | look up the cache on the GPU for ubatches of up to 8 tokens (CUDA, experimental) |
 | `--moe-cache-elastic` | size the cache to the free device memory, growing and shrinking with it; `--moe-cache-mib` is the initial size (CUDA, experimental) |
 | `--kv-elastic` | map the KV cache only for the cells in use (CUDA, single stream with flash attention, experimental) |
-| `--layer-major N`, `--layer-major-min-tokens N` | layer-major prefill: run N layers over all ubatches of a batch, so the host experts cross PCIe once per batch (qwen4exp only) |
+| `--layer-major N`, `--layer-major-min-tokens N` | layer-major prefill: run N layers over all ubatches of a batch, so the host experts cross PCIe once per batch, the experts of the MTP draft layer included (qwen4exp only) |
 
 The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU computes a share `F` of the misses while the device computes the hits and uploads the other misses into the cache. This is faster when the CPU reads the host experts faster than the device can upload them, for example with fast RAM, a PCIe 4 link or experts that are not in pinned memory. The host experts are pinned with `-lm none`, `-lm mlock` and `-lm dio`, unless `--no-host`, but not when they are mmap'd (the default). The device uploads pinned experts at the full speed of the link, so the CPU share often does not help then. Until the cache is full every miss is uploaded, so the cache fills as fast as without the CPU share. The best share depends on the machine, the model and the cache size.
 

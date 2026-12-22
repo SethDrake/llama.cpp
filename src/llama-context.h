@@ -356,6 +356,9 @@ private:
     void lm_set_carry(int64_t token_offset, int64_t n_tokens);
     // remove the batch from the memory after a failed layer-major batch
     void lm_seq_rm_batch();
+    // copy the host experts of the MTP layer to the device for a batch of several ubatches, freed by lm_end()
+    // does nothing if the free memory does not allow it: the scheduler then copies them for each ubatch
+    void lm_stage_mtp(uint32_t n_tokens_all);
     // leave layer-major mode at the end of a batch
     void lm_end();
     // a layer range graph may not use every input, add the unused ones so that the scheduler assigns them a backend

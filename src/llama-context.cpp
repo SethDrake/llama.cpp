@@ -2564,6 +2564,70 @@ void llama_context::lm_seq_rm_batch() {
     }
 }
 
+void llama_context::lm_stage_mtp(uint32_t n_tokens_all) {
+    if (cparams.n_layer_major <= 0 || model.arch != LLM_ARCH_QWEN4EXP ||
+            n_tokens_all <= cparams.n_ubatch || n_tokens_all < cparams.layer_major_min_tokens) {
+        return;
+    }
+
+    const int32_t il = model.hparams.n_layer(); // the single MTP block, see llama_model_qwen4exp::graph_mtp
+
+    const auto experts = llama_lm_host_experts(model, il);
+
+    ggml_backend_dev_t dev = model.dev_layer(il);
+    if (experts.empty() || dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return;
+    }
+
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+
+    size_t size = 0;
+    for (const ggml_tensor * w : experts) {
+        size += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, w), ggml_backend_buft_get_alignment(buft));
+    }
+
+    // the MoE cache of the target context gives the memory back; a fixed one cannot, and an allocation above
+    // the free memory would be paged by the driver, which costs more than the copies for each ubatch
+    const size_t margin = 256ull*1024*1024;
+    llama_lm_make_room(buft, size + margin);
+
+    size_t free  = 0;
+    size_t total = 0;
+    ggml_backend_dev_memory(dev, &free, &total);
+    if (free < size + margin) {
+        LLAMA_LOG_DEBUG("%s: %.2f MiB free, %.2f MiB needed, the MTP experts are copied for each ubatch\n", __func__,
+                free/1024.0/1024.0, (size + margin)/1024.0/1024.0);
+        return;
+    }
+
+    lm.stage_buf.reset(ggml_backend_buft_alloc_buffer(buft, size));
+    if (!lm.stage_buf) {
+        return;
+    }
+    lm.stage_fallback = true; // freed by lm_end()
+    ggml_backend_buffer_set_usage(lm.stage_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead()*experts.size(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    lm.stage_ctx.reset(ggml_init(params));
+
+    char * base = (char *) ggml_backend_buffer_get_base(lm.stage_buf.get());
+    size_t offs = 0;
+    for (ggml_tensor * w : experts) {
+        ggml_tensor * t = llama_lm_place(lm.stage_ctx.get(), lm.stage_buf.get(), base, offs, size, w);
+        ggml_backend_tensor_set(t, w->data, 0, ggml_nbytes(w));
+        lm.staged.emplace(w, t);
+    }
+
+    // the previous graph reads the host experts; lm_end() does the same for the graphs that read the staged ones
+    gf_res_prev_active = nullptr;
+
+    LLAMA_LOG_DEBUG("%s: %.2f MiB of MTP experts staged for %u tokens\n", __func__, size/1024.0/1024.0, n_tokens_all);
+}
+
 void llama_context::lm_end() {
     if (prof_on) {
         for (int i = 0; i < 2; ++i) {
@@ -2606,6 +2670,7 @@ void llama_context::lm_end() {
         ggml_backend_sched_synchronize(sched.get());
         lm.stage_buf.reset();
         lm.stage_fallback = false;
+        gf_res_prev_active = nullptr; // it may read the freed experts
     }
     lm.stage    = nullptr;
     lm.il_start = 0;
@@ -3128,7 +3193,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ~lm_scope() { ctx->lm_end(); }
     } lm_guard { this };
 
-    if (!has_embd_row && !has_state_row && lm_prepare(n_tokens_all) && (mctx->replay() || (LLAMA_LOG_WARN("%s: layer-major prefill: replay failed\n", __func__), false))) {
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        lm_stage_mtp(n_tokens_all);
+    } else if (!has_embd_row && !has_state_row && lm_prepare(n_tokens_all) && (mctx->replay() || (LLAMA_LOG_WARN("%s: layer-major prefill: replay failed\n", __func__), false))) {
         const int ret = lm_run_ranges(mctx.get(), n_tokens_all, n_outputs_all);
         if (ret != 0) {
             return ret;
@@ -3896,7 +3963,7 @@ llm_graph_params llama_context::graph_params(
         /*.lm_il_start =*/ lm.il_start,
         /*.lm_il_end   =*/ lm.il_end,
         /*.lm_carry    =*/ lm.carry,
-        /*.lm_staged   =*/ lm.il_end >= 0 ? &lm.staged : nullptr,
+        /*.lm_staged   =*/ lm.il_end >= 0 || !lm.staged.empty() ? &lm.staged : nullptr,
         /*.lm_inputs   =*/ lm.il_end >= 0 ? &lm.inputs : nullptr,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
