@@ -336,6 +336,8 @@ private:
     };
     compute_vmm_fns cvmm;
     std::unordered_map<ggml_backend_buffer_t, uint64_t> cvmm_shrinks; // per buffer: llama_kv_elastic_shrinks() last seen
+    size_t cvmm_last_mapped   = 0; // of the elastic compute buffer used last, bytes
+    size_t cvmm_last_reserved = 0;
 
     bool compute_vmm_resolve(ggml_backend_buffer_type_t buft);
     static ggml_backend_buffer_t compute_vmm_alloc(ggml_backend_buffer_type_t buft, size_t size, void * user_data);
@@ -344,6 +346,7 @@ private:
     // layer-major prefill helpers, see decode()
     // whether the batch qualifies, allocating the carry and staging buffers on first use
     bool lm_prepare(uint32_t n_tokens_all);
+    size_t lm_headroom(uint32_t n_tokens_all) const; // the device memory to keep free while the MoE cache memory is lent
     // run the layer ranges before the last one over all ubatches of mctx, returns the decode() error code, 0 on success
     int  lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_tokens_all, uint32_t n_outputs_all);
     // copy the host experts of layers [il_start, il_end) to the staging buffer,

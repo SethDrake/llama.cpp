@@ -1417,8 +1417,15 @@ struct llama_moe_cache::impl {
                     extra += (int64_t) (g.bank_offs.size()*vmm_gran);
                 }
             }
-            resize_device((int32_t) id, slot_bytes_in_use((int32_t) id) - (int64_t) bytes - extra, true);
-            res += before - std::min(before, d.buf_size);
+            // a group below its share of the target keeps its slots, so one pass may free less than asked: lower the target by the rest
+            size_t  got    = 0;
+            int64_t target = slot_bytes_in_use((int32_t) id) - extra;
+            for (int pass = 0; pass < 8 && res + got < bytes && target > 0; ++pass) {
+                target -= (int64_t) (bytes - res - got);
+                resize_device((int32_t) id, target, true);
+                got = before - std::min(before, d.buf_size);
+            }
+            res += got;
             t_tick = ggml_time_us(); // the free memory is read again after the caller allocated
         }
         return res;

@@ -2000,8 +2000,28 @@ static void llama_lm_make_room(ggml_backend_buffer_type_t buft, size_t bytes) {
     }
 }
 
-// the device memory kept free for the compute buffers, the pools and the kv caches that grow while the MoE cache is lent
+// the device memory kept free for the pools and the other processes while the MoE cache is lent, on top of the growth below
 static constexpr size_t llama_lm_margin = 512ull*1024*1024;
+
+size_t llama_context::lm_headroom(uint32_t n_tokens_all) const {
+    if (cvmm_last_reserved == 0) {
+        return llama_lm_margin; // the compute buffer is allocated in full
+    }
+
+    // the elastic compute buffer (and a little, the indexer kv cache) grows during the batch, when the cache cannot shrink
+    // the peak of a range graph is a part per ubatch token, plus one per cell in use, which is bounded by the share
+    // of the worst case; measured with Qwen4-35B-A3B, ubatch 1024: 288 MiB at 16K cells, 304 MiB at 32K
+    uint64_t n_cells = n_tokens_all;
+    for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+        n_cells += memory->seq_pos_max(s) + 1;
+    }
+    n_cells = std::min<uint64_t>(n_cells, cparams.n_ctx);
+
+    const size_t peak = std::min<size_t>(cvmm_last_reserved,
+            256ull*1024*cparams.n_ubatch + (size_t) ((double) cvmm_last_reserved*n_cells/cparams.n_ctx));
+
+    return llama_lm_margin + (peak > cvmm_last_mapped ? peak - cvmm_last_mapped : 0);
+}
 
 bool llama_context::lm_prepare(uint32_t n_tokens_all) {
     if (lm.off || cparams.n_layer_major <= 0) {
@@ -2103,7 +2123,7 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
         moe_cache->reset(0);
     }
 
-    llama_lm_make_room(buft, carry_size + (in_cache ? 0 : stage_size) + llama_lm_margin);
+    llama_lm_make_room(buft, carry_size + (in_cache ? 0 : stage_size) + lm_headroom(n_tokens_all));
 
     lm.carry_buf.reset(ggml_backend_buft_alloc_buffer(buft, carry_size));
     lm.stage_buf.reset(lm.carry_buf && !in_cache ? ggml_backend_buft_alloc_buffer(buft, stage_size) : nullptr);
@@ -2415,7 +2435,7 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
         lm.arenas.push_back({ buf, (char *) ggml_backend_buffer_get_base(buf), size });
     };
 
-    llama_lm_make_room(lm.stage_buft, llama_lm_margin);
+    llama_lm_make_room(lm.stage_buft, lm_headroom(n_tokens_all));
 
     if (lm.stage_buf) {
         lm.stage = lm.stage_buf.get();
@@ -3952,6 +3972,8 @@ bool llama_context::compute_vmm_map(ggml_backend_buffer_t buf, size_t size, void
     const size_t step = 16ull*1024*1024;
     const size_t need = std::min(reserved, GGML_PAD(size, step));
     const size_t mapped = f.mapped(buf); // always the prefix [0, mapped)
+    lctx->cvmm_last_mapped   = mapped;
+    lctx->cvmm_last_reserved = reserved;
 
     // the memory above the peak stays mapped until the kv cache gives memory back: the next prompt likely needs it again
     const uint64_t shrinks = llama_kv_elastic_shrinks();
@@ -3960,6 +3982,7 @@ bool llama_context::compute_vmm_map(ggml_backend_buffer_t buf, size_t size, void
         it->second = shrinks;
         if (mapped > need) {
             f.unmap(buf, need, reserved - need);
+            lctx->cvmm_last_mapped = f.mapped(buf);
             LLAMA_LOG_INFO("%s: elastic compute buffer %.2f -> %.2f MiB mapped\n", __func__, mapped/1024.0/1024.0, f.mapped(buf)/1024.0/1024.0);
             return true;
         }
@@ -3988,6 +4011,7 @@ bool llama_context::compute_vmm_map(ggml_backend_buffer_t buf, size_t size, void
             return false;
         }
     }
+    lctx->cvmm_last_mapped = f.mapped(buf);
     LLAMA_LOG_INFO("%s: elastic compute buffer %.2f -> %.2f MiB mapped\n", __func__, mapped/1024.0/1024.0, f.mapped(buf)/1024.0/1024.0);
     return true;
 }
