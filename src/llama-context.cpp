@@ -1981,6 +1981,28 @@ static std::vector<ggml_tensor *> llama_lm_host_experts(const llama_model & mode
     return res;
 }
 
+// an elastic MoE cache gives back device memory until `bytes` are free: while its memory is lent it cannot shrink,
+// and on Windows an allocation above the free memory succeeds and the driver pages the device memory instead
+static void llama_lm_make_room(ggml_backend_buffer_type_t buft, size_t bytes) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev == nullptr) {
+        return;
+    }
+    size_t free  = 0;
+    size_t total = 0;
+    ggml_backend_dev_memory(dev, &free, &total);
+    if (free < bytes) {
+        const size_t got = llama_moe_cache_reclaim(buft, bytes - free);
+        if (got > 0) {
+            LLAMA_LOG_INFO("%s: layer-major prefill: %.2f MiB free, %.2f MiB needed, the elastic MoE cache gave back %.2f MiB\n", __func__,
+                    free/1024.0/1024.0, bytes/1024.0/1024.0, got/1024.0/1024.0);
+        }
+    }
+}
+
+// the device memory kept free for the compute buffers, the pools and the kv caches that grow while the MoE cache is lent
+static constexpr size_t llama_lm_margin = 512ull*1024*1024;
+
 bool llama_context::lm_prepare(uint32_t n_tokens_all) {
     if (lm.off || cparams.n_layer_major <= 0) {
         return false;
@@ -2080,6 +2102,8 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
         }
         moe_cache->reset(0);
     }
+
+    llama_lm_make_room(buft, carry_size + (in_cache ? 0 : stage_size) + llama_lm_margin);
 
     lm.carry_buf.reset(ggml_backend_buft_alloc_buffer(buft, carry_size));
     lm.stage_buf.reset(lm.carry_buf && !in_cache ? ggml_backend_buft_alloc_buffer(buft, stage_size) : nullptr);
@@ -2390,6 +2414,8 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
     auto add_arena = [&](ggml_backend_buffer_t buf, size_t size) {
         lm.arenas.push_back({ buf, (char *) ggml_backend_buffer_get_base(buf), size });
     };
+
+    llama_lm_make_room(lm.stage_buft, llama_lm_margin);
 
     if (lm.stage_buf) {
         lm.stage = lm.stage_buf.get();
