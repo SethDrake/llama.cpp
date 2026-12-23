@@ -1982,8 +1982,8 @@ static std::vector<ggml_tensor *> llama_lm_host_experts(const llama_model & mode
     return res;
 }
 
-// an elastic MoE cache gives back device memory until `bytes` are free: while its memory is lent it cannot shrink,
-// and on Windows an allocation above the free memory succeeds and the driver pages the device memory instead
+// an elastic MoE cache gives back device memory until `bytes` are free: while its memory is lent it can only drop the part
+// that the prefill does not use, and on Windows an allocation above the free memory succeeds and the driver pages the device memory instead
 static void llama_lm_make_room(ggml_backend_buffer_type_t buft, size_t bytes) {
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
     if (dev == nullptr) {
@@ -2022,6 +2022,32 @@ size_t llama_context::lm_headroom(uint32_t n_tokens_all) const {
             256ull*1024*cparams.n_ubatch + (size_t) ((double) cvmm_last_reserved*n_cells/cparams.n_ctx));
 
     return llama_lm_margin + (peak > cvmm_last_mapped ? peak - cvmm_last_mapped : 0);
+}
+
+// a layer-major batch runs for seconds, in which other processes may take device memory. On Windows the driver then moves
+// buffers of this process to host memory and leaves them there, which slows the rest of the prefill several times.
+// So the cache memory that the prefill does not use is given back before the free memory runs out
+void llama_context::lm_watch_memory(uint32_t n_tokens_all) {
+    static constexpr int64_t interval_us = 50000;
+    static constexpr size_t  slack       = 160ull*1024*1024; // the part of the margin that the pools may take
+
+    if (!lm.stage_lent) {
+        return;
+    }
+    const int64_t t_us = ggml_time_us();
+    if (t_us - lm.t_watch_us < interval_us) {
+        return;
+    }
+    lm.t_watch_us = t_us;
+
+    size_t free  = 0;
+    size_t total = 0;
+    ggml_backend_dev_memory(ggml_backend_buft_get_device(lm.stage_buft), &free, &total);
+
+    const size_t need = lm_headroom(n_tokens_all);
+    if (free + slack < need) {
+        llama_lm_make_room(lm.stage_buft, need);
+    }
 }
 
 bool llama_context::lm_prepare(uint32_t n_tokens_all) {
@@ -2436,7 +2462,17 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
         lm.arenas.push_back({ buf, (char *) ggml_backend_buffer_get_base(buf), size });
     };
 
-    llama_lm_make_room(lm.stage_buft, lm_headroom(n_tokens_all));
+    // the memory that the elastic MoE cache maps for the lend must be free too; the shrink that makes room for it
+    // unmaps some more slots in the lent part, so repeat until the sum settles
+    const size_t lend_size = lm.stage_buf ? 0 : 2*lm.stage_size;
+    for (size_t extra = 0, i = 0; i < 4; ++i) {
+        llama_lm_make_room(lm.stage_buft, lm_headroom(n_tokens_all) + extra);
+        const size_t prev = extra;
+        extra = moe_cache && lend_size > 0 ? moe_cache->lend_extra(lm.stage_buft, lend_size) : 0;
+        if (extra <= prev) {
+            break;
+        }
+    }
 
     if (lm.stage_buf) {
         lm.stage = lm.stage_buf.get();
@@ -2465,10 +2501,14 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
                 lm.ring_cache = true;
                 ring_reset();
                 add_arena(lm.stage, std::min(moe_cache->lent_size(), 2*lm.stage_size));
+                moe_cache->lent_use(2*lm.stage_size);
             }
         }
         if (!lm.stage) {
             lm.stage = moe_cache->lend(lm.stage_buft, lm.stage_size);
+            if (lm.stage) {
+                moe_cache->lent_use(lm.stage_size);
+            }
         }
         lm.stage_lent = lm.stage != nullptr;
         if (!lm.stage) {
@@ -2516,6 +2556,7 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
             }
 
             lm_set_carry(n_tokens_prev, ubatch.n_tokens);
+            lm_watch_memory(n_tokens_all);
 
             ggml_status status;
             if (!process_ubatch(ubatch, gtype, mctx, status)) {
@@ -3229,6 +3270,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         if (lm.il_end >= 0) {
             lm_set_carry(n_tokens_prev, ubatch.n_tokens);
+            lm_watch_memory(n_tokens_all);
         }
 
         ggml_status status;

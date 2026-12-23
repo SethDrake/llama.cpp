@@ -351,6 +351,8 @@ private:
     // whether the batch qualifies, allocating the carry and staging buffers on first use
     bool lm_prepare(uint32_t n_tokens_all);
     size_t lm_headroom(uint32_t n_tokens_all) const; // the device memory to keep free while the MoE cache memory is lent
+    // checks the free device memory during a layer-major batch, see the definition
+    void   lm_watch_memory(uint32_t n_tokens_all);
     // run the layer ranges before the last one over all ubatches of mctx, returns the decode() error code, 0 on success
     int  lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_tokens_all, uint32_t n_outputs_all);
     // copy the host experts of layers [il_start, il_end) to the staging buffer,
@@ -412,6 +414,7 @@ private:
         ggml_backend_buffer_type_t stage_buft = nullptr;
         size_t                  stage_size = 0;
         bool                    stage_lent = false; // stage is the MoE cache memory, reset by lm_end()
+        int64_t                 t_watch_us = 0; // the last lm_watch_memory() check
         bool                    stage_fallback = false; // stage_buf was allocated because the MoE cache could not lend, freed by lm_end()
         ggml_context_ptr        stage_ctx; // the staged expert tensors of the current range
 

@@ -677,6 +677,7 @@ struct llama_moe_cache::impl {
     bool    lent      = false;
     int32_t lent_dev  = -1;
     size_t  lent_L    = 0;     // the usable size of the lent buffer
+    size_t  lent_keep = 0;     // the part of it that the borrower uses, see lent_use()
     bool    remapped  = false; // an elastic lend unmapped the banks after lent_L: reset() starts empty
     // the routing of the prefill that borrowed the memory, [layer][token*n_used + k], counted by reset()
     std::vector<std::vector<int32_t>> prefill_ids;
@@ -1217,8 +1218,10 @@ struct llama_moe_cache::impl {
     // maps the head, the slots [0, n_cap + 1) of each expert bank (MMQ reads past the last expert) and its zero and
     // staging slots, and unmaps the granules between them; false if the memory cannot be mapped, the mapping is then
     // partial and sync_mapping() must be called again with smaller capacities
+    // the memory in use by a borrower stays mapped
     bool sync_mapping(int32_t id) {
         device & d = devices[id];
+        const size_t keep = lent && id == lent_dev ? GGML_PAD(lent_keep, vmm_gran) : 0;
         ggml_backend_buffer_t buf = d.buf.get();
         bool ok = vmm_map(buf, 0, d.fixed_size);
         size_t mapped = d.fixed_size;
@@ -1232,7 +1235,7 @@ struct llama_moe_cache::impl {
                 const size_t stride = g.ref[ip]->nb[2];
                 const size_t head   = std::min(region, (size_t) (g.n_cap + 1)*stride);
                 const size_t tail   = (size_t) g.n_slots*stride;
-                const size_t u0     = GGML_PAD(head, vmm_gran);
+                const size_t u0     = std::max(GGML_PAD(head, vmm_gran), keep > off ? keep - off : 0);
                 const size_t u1     = tail/vmm_gran*vmm_gran;
                 if (u1 > u0) {
                     vmm_unmap(buf, off + u0, u1 - u0);
@@ -1275,6 +1278,24 @@ struct llama_moe_cache::impl {
         return p;
     }
 
+    // the unmapped bytes in the first size bytes of the buffer of device id
+    size_t unmapped_before(int32_t id, size_t size) const {
+        size_t res = 0;
+        for (const group & g : groups) {
+            if (g.id != id || g.n_slots == 0) {
+                continue;
+            }
+            for (size_t ip = 0; ip < g.bank_offs.size(); ++ip) {
+                const size_t off    = g.bank_offs[ip];
+                const size_t stride = g.ref[ip]->nb[2];
+                const size_t u0     = off + GGML_PAD(std::min(bank_region(g, ip), (size_t) (g.n_cap + 1)*stride), vmm_gran);
+                const size_t u1     = std::min(off + (size_t) g.n_slots*stride/vmm_gran*vmm_gran, GGML_PAD(size, vmm_gran));
+                res += u1 > u0 ? u1 - u0 : 0;
+            }
+        }
+        return res;
+    }
+
     // sets the capacity of the groups of device id to n_cap[group], shrinking first; a growth that cannot be mapped is undone
     // returns false if the mapping fails even then
     bool set_capacities(int32_t id, const std::vector<int32_t> & n_cap) {
@@ -1291,6 +1312,17 @@ struct llama_moe_cache::impl {
             const int32_t n = std::clamp(n_cap[ig], g.n_min, g.n_slots);
             if (n < g.n_cap) {
                 g.lru.set_cap(n); // evicts before the slots are unmapped
+                if (lent) {
+                    // g.lru is empty: evict from the state that reset() restores
+                    saved_lru[ig].set_cap(n);
+                    for (int32_t il : g.layers) {
+                        for (int32_t & s : saved_maps[il]) {
+                            if (s >= n && s < g.n_slots) {
+                                s = g.lru.empty;
+                            }
+                        }
+                    }
+                }
                 g.n_cap = n;
                 shrunk  = true;
             } else if (n > g.n_cap) {
@@ -1301,8 +1333,8 @@ struct llama_moe_cache::impl {
         if (!shrunk && !grown) {
             return true;
         }
-        if (shrunk) {
-            maps_dirty = true;
+        if (shrunk && !lent) {
+            maps_dirty = true; // reset() uploads the maps of a lent cache, their memory is in use by the borrower
         }
         bool ok = sync_mapping(id);
         if (!ok && grown) {
@@ -1399,15 +1431,25 @@ struct llama_moe_cache::impl {
     }
 
     // shrinks the cache on device dev by at least bytes, returns the bytes unmapped
+    // a lent cache drops the experts of the slots that the borrower does not use
     size_t reclaim(ggml_backend_dev_t dev, size_t bytes) {
-        if (!elastic || lent) {
+        if (!elastic || (lent && remapped)) {
             return 0;
+        }
+        if (lent && ggml_backend_get_device(devices[lent_dev].backend) == dev) {
+            lent_L = std::min(lent_L, GGML_PAD(lent_keep, vmm_gran));
         }
         size_t res = 0;
         for (size_t id = 0; id < devices.size(); ++id) {
             device & d = devices[id];
             if (!d.buf || ggml_backend_get_device(d.backend) != dev) {
                 continue;
+            }
+            if (lent) {
+                sync_mapping((int32_t) id); // gives back the holes mapped for the lend after the part in use
+                if (d.buf_size <= lent_L) {
+                    continue; // the borrower uses all of it
+                }
             }
             const size_t before = d.buf_size;
             // the granules at the ends of the holes stay mapped: ask for one more granule per bank
@@ -1423,7 +1465,11 @@ struct llama_moe_cache::impl {
             for (int pass = 0; pass < 8 && res + got < bytes && target > 0; ++pass) {
                 target -= (int64_t) (bytes - res - got);
                 resize_device((int32_t) id, target, true);
+                const size_t prev = got;
                 got = before - std::min(before, d.buf_size);
+                if (lent && got == prev) {
+                    break; // the slots left are in the part in use, evicting them frees nothing
+                }
             }
             res += got;
             t_tick = ggml_time_us(); // the free memory is read again after the caller allocated
@@ -1810,6 +1856,7 @@ struct llama_moe_cache::impl {
                 }
                 lent_dev = id;
                 lent_L   = L;
+                lent_keep = L;
                 // the slot maps are emptied now: no graph built while lent reads the banks
                 if (pending) {
                     // the logs are dropped with the cached experts, but the lookups must be done with the banks
@@ -2409,6 +2456,24 @@ size_t llama_moe_cache_reclaim(ggml_backend_buffer_type_t buft, size_t bytes) {
 
 size_t llama_moe_cache::lent_size() const {
     return pimpl->lent ? pimpl->lent_L : 0;
+}
+
+size_t llama_moe_cache::lend_extra(ggml_backend_buffer_type_t buft, size_t size) const {
+    if (pimpl->elastic && !pimpl->lent) {
+        for (size_t id = 0; id < pimpl->devices.size(); ++id) {
+            const auto & d = pimpl->devices[id];
+            if (d.buf && d.buft == buft && size <= ggml_backend_buffer_get_size(d.buf.get())) {
+                return pimpl->unmapped_before((int32_t) id, size);
+            }
+        }
+    }
+    return 0;
+}
+
+void llama_moe_cache::lent_use(size_t size) {
+    if (pimpl->lent) {
+        pimpl->lent_keep = std::min(size, pimpl->lent_L);
+    }
 }
 
 void llama_moe_cache::prepare() {

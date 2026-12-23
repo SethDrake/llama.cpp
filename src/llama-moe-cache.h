@@ -85,9 +85,16 @@ public:
     // the cache looks empty and must not be used until reset()
     ggml_backend_buffer_t lend(ggml_backend_buffer_type_t buft, size_t size);
 
+    // the device memory that lend(buft, size) maps in addition to the memory of the cache: the unused slots of an elastic cache
+    size_t lend_extra(ggml_backend_buffer_type_t buft, size_t size) const;
+
     // the usable size of the lent buffer, from its start: at least the size asked from lend(); an elastic cache maps only
     // this part of its reserved buffer
     size_t lent_size() const;
+
+    // the borrower uses only the first size bytes of the lent buffer (all of lent_size() by default):
+    // llama_moe_cache_reclaim() may unmap the memory after them until reset()
+    void lent_use(size_t size);
 
     // restores the cache as it was before lend(): the experts within the first `written` bytes of the lent buffer are uploaded
     // again; the caller must have synchronized the backends that used the buffer
@@ -112,5 +119,5 @@ private:
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
 
 // shrinks the elastic MoE caches on the device of buft to free at least bytes of device memory, e.g. for an elastic kv cache
-// returns the bytes freed, 0 if there is no such cache or it is lent
+// returns the bytes freed, 0 if there is no such cache; a lent cache frees only the memory that the borrower does not use
 size_t llama_moe_cache_reclaim(ggml_backend_buffer_type_t buft, size_t bytes);
