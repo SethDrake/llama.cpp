@@ -182,6 +182,10 @@ struct llama_context {
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
+    // capture the state of a sequence in the middle of the next decode, see llama_state_seq_capture_ext()
+    bool   state_seq_capture(llama_seq_id seq_id, llama_pos pos_max, llama_state_seq_flags flags);
+    size_t state_seq_get_captured(uint8_t * dst, size_t size, llama_pos * pos);
+
     bool state_load_file(
             const char * filepath,
            llama_token * tokens_out,
@@ -375,6 +379,12 @@ private:
     size_t state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
     size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
 
+    // the state capture of the current decode: capture_begin() takes the request, capture_ubatch() runs after each ubatch
+    // of the current layer range, capture_end() validates the result
+    void capture_begin();
+    void capture_ubatch(const llama_ubatch & ubatch);
+    void capture_end();
+
     //
     // members
     //
@@ -440,6 +450,26 @@ private:
     };
 
     layer_major_state lm;
+
+    // see state_seq_capture()
+    // in layer-major mode each layer range runs over all ubatches in turn, so the state is assembled range by range:
+    // every range passes the capture position once and adds the tensors of its layers
+    struct state_capture {
+        bool requested = false; // for the next decode
+        bool active    = false; // the current decode captures
+        bool done      = false; // data holds a complete state
+
+        llama_seq_id          seq_id  = -1;
+        llama_pos             pos_max = -1;
+        llama_state_seq_flags flags   = 0;
+
+        std::unique_ptr<uint8_t[]> data; // not initialized, the state may take tens of MiB
+        size_t                     size = 0;
+
+        std::vector<llama_pos> layer_pos; // the last position of the sequence in the captured state of each layer
+    };
+
+    state_capture capture;
 
     // LLAMA_LM_PROFILE=1: host time of the ubatch phases (the compute is synchronized), [0] whole-model graphs, [1] layer range graphs
     struct ubatch_profile {

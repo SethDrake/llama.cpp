@@ -967,6 +967,29 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // Capture the state of a sequence in the middle of the next llama_decode() call [EXPERIMENTAL]
+    //
+    // The state is taken after the last ubatch at whose end the last position of the sequence is <= pos_max, so a prompt
+    // does not have to be split into two batches to checkpoint a state that cannot be rewound (e.g. a recurrent one).
+    // pos_max has to be a position of the sequence in the batch.
+    // The request covers one decode call and replaces the previous one, together with its captured state.
+    // Returns false if the flags are not supported (LLAMA_STATE_SEQ_FLAGS_ON_DEVICE).
+    LLAMA_API bool llama_state_seq_capture_ext(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                       llama_pos   pos_max,
+           llama_state_seq_flags   flags);
+
+    // Get the captured state, in the format of llama_state_seq_get_data_ext() with the same flags.
+    // With dst == NULL returns its size: 0 if nothing was captured (the decode failed or no ubatch ended in range).
+    // Otherwise copies the state to dst, releases it and returns the bytes copied (0 if size is too small).
+    // pos (optional) receives the last position of the sequence in the captured state.
+    LLAMA_API size_t llama_state_seq_get_captured(
+            struct llama_context * ctx,
+                         uint8_t * dst,
+                          size_t   size,
+                       llama_pos * pos);
+
     //
     // Decoding
     //

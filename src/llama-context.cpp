@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -2523,6 +2524,8 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
                 return llama_decode_status_ret(status);
             }
 
+            capture_ubatch(ubatch);
+
             n_tokens_prev += ubatch.n_tokens;
         } while (mctx->next());
     }
@@ -2973,6 +2976,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return encode(batch_inp);
     }
 
+    // a decode that fails leaves the capture without a result
+    capture_begin();
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -3399,9 +3405,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
         }
 
+        capture_ubatch(ubatch);
+
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    capture_end();
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -4281,6 +4291,11 @@ public:
     llama_io_write_host(
             uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
 
+    // with filter, the tensors of the layers outside of [il_start, il_end) are skipped, their bytes in the buffer are left as they are
+    llama_io_write_host(
+            uint8_t * p, size_t len, bool filter, int32_t il_start, int32_t il_end) :
+        ptr(p), base_ptr(p), buf_size(len), filter(filter), il_start(il_start), il_end(il_end) {}
+
     ~llama_io_write_host() {
         if (winfos.empty()) {
             return;
@@ -4322,7 +4337,9 @@ public:
         }
 
         // save the write for later during destruction
-        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        if (!filter || in_range(tensor)) {
+            winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        }
 
         ptr += size;
         size_written += size;
@@ -4346,6 +4363,24 @@ private:
         size_t offset;
     };
     std::vector<write_info> winfos;
+
+    const bool    filter   = false;
+    const int32_t il_start = 0;
+    const int32_t il_end   = 0;
+
+    // the layer is the suffix of the name of the memory tensor: "cache_r_l12"
+    bool in_range(const ggml_tensor * tensor) const {
+        const char * name   = tensor->view_src ? tensor->view_src->name : tensor->name;
+        const char * suffix = strrchr(name, 'l');
+
+        int il = -1;
+        int n  = 0;
+        if (suffix == nullptr || sscanf(suffix, "l%d%n", &il, &n) != 1 || suffix[n] != '\0' || il < 0) {
+            throw std::runtime_error(format("no layer in the name of tensor '%s'", name));
+        }
+
+        return il >= il_start && il < il_end;
+    }
 };
 
 class llama_io_read_host : public llama_io_read_i {
@@ -4851,6 +4886,127 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
+    }
+}
+
+bool llama_context::state_seq_capture(llama_seq_id seq_id, llama_pos pos_max, llama_state_seq_flags flags) {
+    capture = state_capture();
+
+    if (seq_id < 0 || (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
+        LLAMA_LOG_ERROR("%s: unsupported request (seq_id = %d, flags = %u)\n", __func__, seq_id, flags);
+        return false;
+    }
+
+    capture.requested = true;
+    capture.seq_id    = seq_id;
+    capture.pos_max   = pos_max;
+    capture.flags     = flags;
+
+    return true;
+}
+
+size_t llama_context::state_seq_get_captured(uint8_t * dst, size_t size, llama_pos * pos) {
+    if (!capture.done) {
+        return 0;
+    }
+
+    if (pos != nullptr) {
+        *pos = capture.layer_pos[0];
+    }
+
+    const size_t res = capture.size;
+    if (dst == nullptr) {
+        return res;
+    }
+
+    if (size < res) {
+        LLAMA_LOG_ERROR("%s: the buffer is too small (%zu < %zu)\n", __func__, size, res);
+        return 0;
+    }
+
+    memcpy(dst, capture.data.get(), res);
+    capture = state_capture();
+
+    return res;
+}
+
+void llama_context::capture_begin() {
+    capture.active    = capture.requested;
+    capture.requested = false;
+    capture.done      = false;
+    capture.data.reset();
+    capture.size = 0;
+    capture.layer_pos.assign(capture.active ? model.hparams.n_layer() : 0, -1);
+}
+
+void llama_context::capture_ubatch(const llama_ubatch & ubatch) {
+    if (!capture.active) {
+        return;
+    }
+
+    llama_pos pos = -1;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
+            if (ubatch.seq_id[i][s] == capture.seq_id) {
+                pos = std::max(pos, ubatch.pos[i]);
+            }
+        }
+    }
+
+    // skip the ubatches that are followed by another one in range for sure
+    if (pos < 0 || pos > capture.pos_max || pos + (llama_pos) cparams.n_ubatch <= capture.pos_max) {
+        return;
+    }
+
+    const int32_t il_start = lm.il_end >= 0 ? lm.il_start : 0;
+    const int32_t il_end   = lm.il_end >= 0 ? lm.il_end   : (int32_t) capture.layer_pos.size();
+
+    ggml_backend_sched_synchronize(sched.get());
+
+    try {
+        const size_t size = state_seq_get_size(capture.seq_id, capture.flags);
+        if (size == 0) {
+            throw std::runtime_error("the state is empty");
+        }
+        if (size != capture.size) {
+            // the layers captured before are lost, capture_end() finds them by their position
+            std::fill(capture.layer_pos.begin(), capture.layer_pos.end(), -1);
+            capture.data.reset(new uint8_t[size]);
+            capture.size = size;
+        }
+
+        // the metadata is written for every range, the memory cells are the same each time
+        // the tensors are read when io is destroyed
+        llama_io_write_host io(capture.data.get(), capture.size, lm.il_end >= 0, il_start, il_end);
+
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&capture.seq_id, sizeof(capture.seq_id));
+
+        const size_t n_written = state_seq_write_data(io, capture.seq_id, capture.flags);
+        if (n_written != size) {
+            throw std::runtime_error(format("expected %zu bytes, got %zu", size, n_written));
+        }
+    } catch (const std::exception & err) {
+        LLAMA_LOG_WARN("%s: failed to capture the state of seq_id = %d at pos = %d: %s\n", __func__, capture.seq_id, pos, err.what());
+        capture.active = false;
+        return;
+    }
+
+    std::fill(capture.layer_pos.begin() + il_start, capture.layer_pos.begin() + il_end, pos);
+}
+
+void llama_context::capture_end() {
+    if (!capture.active) {
+        return;
+    }
+    capture.active = false;
+
+    const auto & lp = capture.layer_pos;
+
+    capture.done = !lp.empty() && lp[0] >= 0 && std::all_of(lp.begin(), lp.end(), [&](llama_pos p) { return p == lp[0]; });
+    if (!capture.done) {
+        LLAMA_LOG_DEBUG("%s: no state of seq_id = %d captured at pos <= %d\n", __func__, capture.seq_id, capture.pos_max);
+        capture = state_capture();
     }
 }
 
@@ -6033,6 +6189,14 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+bool llama_state_seq_capture_ext(llama_context * ctx, llama_seq_id seq_id, llama_pos pos_max, llama_state_seq_flags flags) {
+    return ctx->state_seq_capture(seq_id, pos_max, flags);
+}
+
+size_t llama_state_seq_get_captured(llama_context * ctx, uint8_t * dst, size_t size, llama_pos * pos) {
+    return ctx->state_seq_get_captured(dst, size, pos);
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

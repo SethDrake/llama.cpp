@@ -215,6 +215,21 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // (optional) the state after the token at index i_batch of the last processed batch
+    virtual bool can_get_state_at() const {
+        switch (type) {
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                return true; // no state
+            default:
+                return false;
+        }
+    }
+    virtual bool get_state_at(llama_seq_id /*seq_id*/, int32_t /*i_batch*/, std::vector<uint8_t> & /*data*/) const { return false; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -2452,6 +2467,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
     }
+
+    // with shared memory not every target row is available, chained heads leave the draft context at the last head
+    bool can_get_state_at() const override {
+        return !is_mem_shared && !chain_heads;
+    }
+
+    // the pending row is the target row of the last token
+    bool get_state_at(llama_seq_id seq_id, int32_t i_batch, std::vector<uint8_t> & data) const override {
+        if (!can_get_state_at() || seq_id < 0 || seq_id >= (llama_seq_id) n_seq ||
+                i_batch_beg[seq_id] < 0 || i_batch < i_batch_beg[seq_id] || i_batch > i_batch_end[seq_id]) {
+            return false;
+        }
+
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        data.resize(row_bytes);
+
+        if (dev_rows) {
+            return llama_get_embeddings_nextn_rows(params.ctx_tgt, i_batch, 1, (float *) data.data());
+        }
+
+        const float * h = llama_get_embeddings_nextn_ith(params.ctx_tgt, i_batch);
+        if (h == nullptr) {
+            return false;
+        }
+        std::memcpy(data.data(), h, row_bytes);
+        return true;
+    }
 };
 
 // state of self-speculation (simple implementation, not ngram-map)
@@ -3710,6 +3752,25 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
     for (auto & impl : spec->impls) {
         impl->set_state(seq_id, data);
     }
+}
+
+bool common_speculative_can_get_state_at(const common_speculative * spec) {
+    return spec == nullptr || std::all_of(spec->impls.begin(), spec->impls.end(),
+            [](const auto & impl) { return impl->can_get_state_at(); });
+}
+
+bool common_speculative_get_state_at(common_speculative * spec, llama_seq_id seq_id, int32_t i_batch, std::vector<uint8_t> & data) {
+    if (spec == nullptr) {
+        return false;
+    }
+
+    for (auto & impl : spec->impls) {
+        if (impl->get_state_at(seq_id, i_batch, data)) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 void common_speculative_print_stats(const common_speculative * spec) {

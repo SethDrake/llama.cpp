@@ -535,6 +535,85 @@ struct case_clear : ctx_test {
     }
 };
 
+// capture the state in the middle of a decode: it has to be the state of a context that stopped at that position
+struct case_capture : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "capture"; }
+
+    const char * description() const override {
+        return "a state captured in the middle of a batch matches the one of a shorter decode";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        const llama_pos n_ubatch = 16;
+        const llama_pos n_tokens = 4*n_ubatch;
+        const llama_pos n_state  = 2*n_ubatch;
+
+        ctx_opts opts;
+        opts.n_ctx     = 128;
+        opts.n_batch   = 64;
+        opts.n_ubatch  = n_ubatch;
+        opts.n_seq_max = 1;
+
+        for (const llama_state_seq_flags flags : { LLAMA_STATE_SEQ_FLAGS_NONE, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY }) {
+            // at the end of an ubatch and between two ends
+            for (const llama_pos pos_max : { n_state - 1, n_state + 3 }) {
+                const std::string tag = " (flags " + std::to_string(flags) + ", pos_max " + std::to_string(pos_max) + ")";
+
+                llama_context_ptr ctx     = mr.ctx(opts);
+                llama_context_ptr ctx_ref = mr.ctx(opts);
+                if (!ctx || !ctx_ref) {
+                    return case_result::fail();
+                }
+
+                CTX_REQUIRE(llama_state_seq_capture_ext(ctx.get(), 0, pos_max, flags), "the request was rejected" + tag);
+                CTX_REQUIRE(decode_gen(ctx.get(),     n_vocab, 0, 0, n_tokens), "the prompt decode failed" + tag);
+                CTX_REQUIRE(decode_gen(ctx_ref.get(), n_vocab, 0, 0, n_state),  "the reference decode failed" + tag);
+
+                llama_pos pos = -1;
+                std::vector<uint8_t> state(llama_state_seq_get_captured(ctx.get(), nullptr, 0, &pos));
+                CTX_REQUIRE(!state.empty() && pos == n_state - 1, "captured at pos " + std::to_string(pos) + tag);
+                CTX_REQUIRE(llama_state_seq_get_captured(ctx.get(), state.data(), state.size(), nullptr) == state.size(),
+                        "the captured state was not copied" + tag);
+                CTX_REQUIRE(llama_state_seq_get_captured(ctx.get(), nullptr, 0, nullptr) == 0,
+                        "the captured state was not released" + tag);
+
+                std::vector<uint8_t> state_ref;
+                CTX_REQUIRE(get_seq_state(ctx_ref.get(), 0, flags, state_ref), "no reference state" + tag);
+                CTX_REQUIRE(blobs_equal(state, state_ref), "the captured state differs" + tag);
+
+                // return to the captured position and continue
+                if (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) {
+                    CTX_REQUIRE(set_seq_state(ctx.get(), 0, flags, state), "the state was not restored" + tag);
+                    CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, n_state, -1), "the tail was not removed" + tag);
+                } else {
+                    llama_memory_clear(llama_get_memory(ctx.get()), true);
+                    CTX_REQUIRE(set_seq_state(ctx.get(), 0, flags, state), "the state was not restored" + tag);
+                }
+
+                const llama_token tok = gen_token(n_vocab, 0, n_state);
+
+                std::vector<float> logits;
+                std::vector<float> logits_ref;
+                CTX_REQUIRE(decode_one(ctx.get(), tok, n_state) && decode_one(ctx_ref.get(), tok, n_state) &&
+                            get_current_logits(ctx.get(), logits) && get_current_logits(ctx_ref.get(), logits_ref),
+                        "the decode after the restore failed" + tag);
+
+                const logits_diff diff = compare_logits(logits.data(), logits_ref.data(), logits.size());
+                CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD, "the logits differ, nmse " + std::to_string(diff.nmse()) + tag);
+
+                // the request covers one decode
+                CTX_REQUIRE(llama_state_seq_get_captured(ctx.get(), nullptr, 0, nullptr) == 0, "captured without a request" + tag);
+            }
+        }
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -543,6 +622,7 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
     cases.push_back(std::make_unique<case_shared_seq_reserve>());
     cases.push_back(std::make_unique<case_clear>());
+    cases.push_back(std::make_unique<case_capture>());
 
     return cases;
 }
