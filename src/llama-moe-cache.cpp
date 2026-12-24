@@ -4,6 +4,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-model.h"
+#include "llama-moe-elastic.h"
 
 #include "ggml-cpp.h"
 #include "ggml-cuda.h"
@@ -671,6 +672,8 @@ struct llama_moe_cache::impl {
     static constexpr size_t  floor_size = (size_t) 256 << 20; // the cache keeps at least the slots of this size
     static constexpr int64_t tick_us    = 500000; // prepare() checks the free memory at most this often
     int64_t t_tick     = 0;
+    std::vector<llama_moe_elastic_governor> governors; // [device]
+    std::vector<bool> floor_warned;                    // [device] logged that the floor is above the free memory, until it recovers
     bool    maps_dirty = false; // a shrink emptied slot maps: the device maps are uploaded before the next graph
 
     // the device memory is lent out (see lend()) until reset()
@@ -718,6 +721,12 @@ struct llama_moe_cache::impl {
             if (const char * m = getenv("LLAMA_MOE_CACHE_MARGIN_MIB"); m != nullptr && *m != '\0') {
                 margin = (size_t) std::max(0L, std::strtol(m, nullptr, 10)) << 20;
             }
+            governors.resize(devices.size());
+            for (auto & g : governors) {
+                g.margin     = margin;
+                g.hysteresis = hysteresis;
+            }
+            floor_warned.assign(devices.size(), false);
         }
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
@@ -1357,28 +1366,24 @@ struct llama_moe_cache::impl {
         return ok;
     }
 
-    // resizes the groups of device id so that their expert slots take about `bytes`, split like the budget
+    // resizes the groups of device id so that their expert slots take at most `bytes` (but at least their floors), split like the budget
     bool resize_device(int32_t id, int64_t bytes, bool shrink_only) {
-        size_t hb = 0;
-        for (const group & g : groups) {
-            if (g.id == id && g.n_slots > 0) {
-                hb += g.host_bytes;
-            }
-        }
-        if (hb == 0) {
-            return true;
-        }
-        std::vector<int32_t> n_cap(groups.size(), 0);
+        std::vector<size_t> igs;
+        std::vector<llama_moe_elastic_group> parts;
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             const group & g = groups[ig];
-            if (g.id != id || g.n_slots == 0) {
-                continue;
+            if (g.id == id && g.n_slots > 0) {
+                igs.push_back(ig);
+                parts.push_back({ (double) g.host_bytes, g.slot_bytes, g.n_min, shrink_only ? g.n_cap : g.n_slots });
             }
-            const double share = (double) g.host_bytes/hb;
-            n_cap[ig] = (int32_t) std::min<double>(g.n_slots, std::max(0.0, (double) bytes*share/g.slot_bytes));
-            if (shrink_only) {
-                n_cap[ig] = std::min(n_cap[ig], g.n_cap);
-            }
+        }
+        if (parts.empty()) {
+            return true;
+        }
+        const std::vector<int32_t> n = llama_moe_elastic_split(parts, bytes);
+        std::vector<int32_t> n_cap(groups.size(), 0);
+        for (size_t i = 0; i < igs.size(); ++i) {
+            n_cap[igs[i]] = n[i];
         }
         return set_capacities(id, n_cap);
     }
@@ -1405,7 +1410,8 @@ struct llama_moe_cache::impl {
         }
     }
 
-    // keeps `margin` bytes of device memory free: shrinks the cache below margin/2, grows it above margin + hysteresis
+    // keeps `margin` bytes of device memory free: shrinks the cache below margin/2, grows it above margin + hysteresis,
+    // after another program took memory only once that memory stayed free for a while
     void tick() {
         if (!elastic || lent) {
             return;
@@ -1423,10 +1429,19 @@ struct llama_moe_cache::impl {
             size_t free;
             size_t total;
             ggml_backend_dev_memory(ggml_backend_get_device(d.backend), &free, &total);
-            if (free >= margin/2 && free <= margin + hysteresis) {
+            const int64_t change = governors[id].update(t, free);
+            if (change == 0) {
                 continue;
             }
-            resize_device((int32_t) id, slot_bytes_in_use((int32_t) id) + (int64_t) free - (int64_t) margin, false);
+            const int64_t before = slot_bytes_in_use((int32_t) id);
+            resize_device((int32_t) id, before + change, change < 0);
+            if (change > 0) {
+                floor_warned[id] = false;
+            } else if (!floor_warned[id] && slot_bytes_in_use((int32_t) id) == before) {
+                floor_warned[id] = true;
+                LLAMA_LOG_WARN("%s: only %.0f MiB of device memory are free and the elastic MoE cache is at its floor of %.0f MiB, expect a slowdown\n", __func__,
+                        free/1024.0/1024.0, before/1024.0/1024.0);
+            }
         }
     }
 
@@ -1459,7 +1474,7 @@ struct llama_moe_cache::impl {
                     extra += (int64_t) (g.bank_offs.size()*vmm_gran);
                 }
             }
-            // a group below its share of the target keeps its slots, so one pass may free less than asked: lower the target by the rest
+            // the slots do not end at granules, so one pass may free less than asked: lower the target by the rest
             size_t  got    = 0;
             int64_t target = slot_bytes_in_use((int32_t) id) - extra;
             for (int pass = 0; pass < 8 && res + got < bytes && target > 0; ++pass) {
@@ -1472,6 +1487,7 @@ struct llama_moe_cache::impl {
                 }
             }
             res += got;
+            governors[id].reclaimed();
             t_tick = ggml_time_us(); // the free memory is read again after the caller allocated
         }
         return res;

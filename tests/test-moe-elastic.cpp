@@ -1,0 +1,167 @@
+#include "testing.h"
+
+#include "../src/llama-moe-elastic.h"
+
+#include <cstdint>
+#include <vector>
+
+static constexpr int64_t MiB = 1024*1024;
+
+using groups_t = std::vector<llama_moe_elastic_group>;
+
+static int64_t bytes_of(const groups_t & groups, const std::vector<int32_t> & n) {
+    int64_t res = 0;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        res += n[i]*(int64_t) groups[i].slot_bytes;
+    }
+    return res;
+}
+
+// groups of different numbers of layers with the same floor, like a model with mixed quantization types
+static groups_t mixed_groups() {
+    const int64_t slot = 1720*1024;
+    groups_t res;
+    for (int32_t n_layer : { 4, 8, 6, 7, 6, 6, 4, 3, 3 }) {
+        res.push_back({ (double) n_layer, (size_t) slot, 320, n_layer*152 });
+    }
+    res.push_back({ 1.0, (size_t) slot, 142, 142 });
+    return res;
+}
+
+static void test_split(testing & t) {
+    const groups_t groups = mixed_groups();
+    std::vector<int32_t> lo;
+    std::vector<int32_t> hi;
+    for (const auto & g : groups) {
+        lo.push_back(g.n_min);
+        hi.push_back(g.n_max);
+    }
+    const int64_t floor = bytes_of(groups, lo);
+    const int64_t full  = bytes_of(groups, hi);
+
+    t.test("hits the target", [&](testing & t) {
+        // one slot per group may be lost to rounding
+        const int64_t slack = (int64_t) (groups.size()*groups[0].slot_bytes);
+        for (int64_t target = floor; target <= full; target += 97*MiB) {
+            const int64_t got = bytes_of(groups, llama_moe_elastic_split(groups, target));
+            t.assert_true("not above the target", got <= target);
+            t.assert_true("not far below it",     got >= target - slack);
+        }
+    });
+
+    t.test("limits", [&](testing & t) {
+        t.assert_true("floor", llama_moe_elastic_split(groups, floor - MiB) == lo);
+        t.assert_true("negative", llama_moe_elastic_split(groups, -MiB) == lo);
+        t.assert_true("full", llama_moe_elastic_split(groups, full + MiB) == hi);
+        t.assert_true("empty", llama_moe_elastic_split({}, MiB).empty());
+    });
+
+    t.test("proportional between the limits", [&](testing & t) {
+        const groups_t g = { { 1.0, 100, 0, 1000 }, { 3.0, 100, 0, 1000 }, { 2.0, 200, 0, 1000 } };
+        const auto n = llama_moe_elastic_split(g, 60000);
+        t.assert_true("shares", n[0] >= 99 && n[0] <= 100 && n[1] >= 299 && n[1] <= 300 && n[2] >= 99 && n[2] <= 100);
+    });
+}
+
+static void test_governor(testing & t) {
+    const int64_t tick = 500000;
+
+    auto make = []() {
+        llama_moe_elastic_governor g;
+        g.margin     = 512*MiB;
+        g.hysteresis = 256*MiB;
+        return g;
+    };
+
+    t.test("thresholds", [&](testing & t) {
+        auto g = make();
+        t.assert_equal("grows at once at the start", 1000*MiB, g.update(1*tick, 1512*MiB));
+        t.assert_equal("keeps inside the band",      int64_t(0), g.update(2*tick, 768*MiB));
+        t.assert_equal("keeps inside the band",      int64_t(0), g.update(3*tick, 256*MiB));
+        t.assert_equal("shrinks to the margin",      -412*MiB, g.update(4*tick, 100*MiB));
+    });
+
+    t.test("growth waits for a calm period", [&](testing & t) {
+        auto g = make();
+        int64_t now = tick;
+        g.update(now, 0);
+        int64_t first = -1;
+        for (int i = 0; i < 40 && first < 0; ++i) {
+            now += tick;
+            const int64_t change = g.update(now, (i == 5 ? 900 : 2000)*MiB);
+            if (change != 0) {
+                first = i;
+                t.assert_equal("grows by the least free memory seen", 388*MiB, change);
+            }
+        }
+        t.assert_equal("after 10 seconds", int64_t(20), first);
+        t.assert_equal("then at once", 488*MiB, g.update(now + tick, 1000*MiB));
+    });
+
+    t.test("a neighbor that comes and goes", [&](testing & t) {
+        auto g = make();
+        int64_t now = tick;
+        g.update(now, 0);
+        for (int i = 0; i < 200; ++i) {
+            now += tick;
+            t.assert_equal("no growth", int64_t(0), g.update(now, (i % 4 < 2 ? 2276 : 512)*MiB));
+        }
+    });
+
+    t.test("idle time is not calm time", [&](testing & t) {
+        auto g = make();
+        g.update(tick, 0);
+        t.assert_equal("starts the period", int64_t(0), g.update(2*tick, 2000*MiB));
+        t.assert_equal("an hour later",     int64_t(0), g.update(3600*int64_t(1000000), 2000*MiB));
+    });
+
+    t.test("own allocations do not delay the growth", [&](testing & t) {
+        auto g = make();
+        g.reclaimed();
+        t.assert_equal("shrinks", -262*MiB, g.update(1*tick, 250*MiB));
+        t.assert_equal("grows at once", 1488*MiB, g.update(2*tick, 2000*MiB));
+        g.reclaimed();
+        g.update(3*tick, 512*MiB);
+        t.assert_true("only the next update is excused", g.update(4*tick, 0) < 0 && g.update(5*tick, 2000*MiB) == 0);
+    });
+}
+
+// the case measured with a program that took 1.5 GiB: the free memory reads 0 while the process is above its budget
+static void test_pressure(testing & t) {
+    const groups_t groups = mixed_groups();
+    llama_moe_elastic_governor g;
+    g.margin     = 512*MiB;
+    g.hysteresis = 256*MiB;
+    const int64_t other = 3654*MiB; // the memory of the process outside of the slots
+    int64_t cache  = bytes_of(groups, llama_moe_elastic_split(groups, 6848*MiB));
+    int64_t now    = 0;
+    auto run = [&](int64_t budget, int n) {
+        for (int i = 0; i < n; ++i) {
+            now += 500000;
+            const int64_t change = g.update(now, (size_t) std::max<int64_t>(0, budget - other - cache));
+            if (change != 0) {
+                cache = bytes_of(groups, llama_moe_elastic_split(groups, cache + change));
+            }
+        }
+    };
+    run(11014*MiB, 1);
+    const int64_t calm = cache;
+    run(9478*MiB, 6);
+    t.assert_true("fits the budget within 3 seconds", other + cache <= (9478 - 256)*MiB);
+    const int64_t shrunk = cache;
+    run(11242*MiB, 3);
+    t.assert_equal("a short pause does not grow it", shrunk, cache);
+    run(11014*MiB, 25);
+    t.assert_true("grows back", cache >= calm - 300*MiB);
+    const int64_t before = cache;
+    run(11014*MiB, 100);
+    t.assert_equal("and stays", before, cache);
+}
+
+int main() {
+    testing t;
+    t.test("split",    test_split);
+    t.test("governor", test_governor);
+    t.test("pressure", test_pressure);
+    return t.summary();
+}
