@@ -1203,6 +1203,10 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
+    // device results that do not depend on the routed experts of the next build_moe_ffn, e.g. a shared expert
+    // computed while the CPU computes the misses of the MoE cache, not moved in the graph if there is no CPU part
+    std::vector<ggml_tensor *> moe_overlap;
+
     const llama_hadamard * hdmd;
 
     ggml_tensor * layer_inp_dev;
