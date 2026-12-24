@@ -1108,6 +1108,28 @@ static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
     return ctx->dev_ptr;
 }
 
+// zeroes [offset, offset + size) of the buffer; of a VMM buffer only the mapped part, the rest is zeroed when it is mapped
+static void ggml_backend_cuda_buffer_zero(ggml_backend_cuda_buffer_context * ctx, size_t offset, size_t size) {
+    ggml_cuda_set_device(ctx->device);
+#ifdef GGML_CUDA_VMM_BUFFER
+    if (ctx->is_vmm()) {
+        const size_t end = std::min(offset + size, ctx->vmm_size);
+        while (offset < end) {
+            const size_t g    = offset/ctx->vmm_gran;
+            const size_t next = std::min(end, (g + 1)*ctx->vmm_gran);
+            if (ctx->vmm_handles[g] != 0) {
+                CUDA_CHECK(cudaMemsetAsync((char *) ctx->dev_ptr + offset, 0, next - offset, cudaStreamPerThread));
+            }
+            offset = next;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        return;
+    }
+#endif
+    CUDA_CHECK(cudaMemsetAsync((char *) ctx->dev_ptr + offset, 0, size, cudaStreamPerThread));
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+}
+
 static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
@@ -1116,16 +1138,14 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
         return GGML_STATUS_SUCCESS;
     }
 
-    if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
-            !ctx->is_vmm()) { // a VMM buffer zero-fills the memory it maps
+    if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         // initialize padding to 0 to avoid possible NaN values
+        // also in a VMM buffer: its memory is zero when it is mapped, but a tensor may be placed over old data
         const size_t original_size = ggml_nbytes(tensor);
         const size_t padded_size = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
 
         if (padded_size > original_size) {
-            ggml_cuda_set_device(ctx->device);
-            CUDA_CHECK(cudaMemsetAsync((char *)tensor->data + original_size, 0, padded_size - original_size, cudaStreamPerThread));
-            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+            ggml_backend_cuda_buffer_zero(ctx, (char *) tensor->data - (char *) ctx->dev_ptr + original_size, padded_size - original_size);
         }
     }
     return GGML_STATUS_SUCCESS;
