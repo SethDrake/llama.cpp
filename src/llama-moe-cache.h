@@ -83,7 +83,12 @@ public:
     // lends the device buffer of the cache on buft, e.g. to hold the experts of a layer-major prefill range,
     // nullptr if the cache has no buffer of at least size bytes on buft or it is already lent
     // the cache looks empty and must not be used until reset()
-    ggml_backend_buffer_t lend(ggml_backend_buffer_type_t buft, size_t size);
+    // keep_free > 0: an elastic cache gives up its memory after the lent part, down to nothing, if less than keep_free bytes of
+    // device memory would stay free; if that is not enough, the result is nullptr unless must is set
+    ggml_backend_buffer_t lend(ggml_backend_buffer_type_t buft, size_t size, size_t keep_free = 0, bool must = true);
+
+    // whether lend(buft, size) can succeed, without changing the cache
+    bool can_lend(ggml_backend_buffer_type_t buft, size_t size) const;
 
     // the device memory that lend(buft, size) maps in addition to the memory of the cache: the unused slots of an elastic cache
     size_t lend_extra(ggml_backend_buffer_type_t buft, size_t size) const;

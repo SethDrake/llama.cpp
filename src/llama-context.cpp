@@ -2002,11 +2002,20 @@ static void llama_lm_make_room(ggml_backend_buffer_type_t buft, size_t bytes) {
 }
 
 // the device memory kept free for the pools and the other processes while the MoE cache is lent, on top of the growth below
-static constexpr size_t llama_lm_margin = 512ull*1024*1024;
+static size_t llama_lm_margin() {
+    static const size_t res = [] {
+        const char * env = getenv("LLAMA_MOE_CACHE_MARGIN_MIB"); // the margin of the elastic MoE cache
+        return (size_t) (env != nullptr && atoi(env) > 0 ? atoi(env) : 512) << 20;
+    }();
+    return res;
+}
+
+// the part of the margin that the pools may take before the cache has to give memory back
+static constexpr size_t llama_lm_slack = 160ull*1024*1024;
 
 size_t llama_context::lm_headroom(uint32_t n_tokens_all) const {
     if (cvmm_last_reserved == 0) {
-        return llama_lm_margin; // the compute buffer is allocated in full
+        return llama_lm_margin(); // the compute buffer is allocated in full
     }
 
     // the elastic compute buffer (and a little, the indexer kv cache) grows during the batch, when the cache cannot shrink
@@ -2021,7 +2030,7 @@ size_t llama_context::lm_headroom(uint32_t n_tokens_all) const {
     const size_t peak = std::min<size_t>(cvmm_last_reserved,
             256ull*1024*cparams.n_ubatch + (size_t) ((double) cvmm_last_reserved*n_cells/cparams.n_ctx));
 
-    return llama_lm_margin + (peak > cvmm_last_mapped ? peak - cvmm_last_mapped : 0);
+    return llama_lm_margin() + (peak > cvmm_last_mapped ? peak - cvmm_last_mapped : 0);
 }
 
 // a layer-major batch runs for seconds, in which other processes may take device memory. On Windows the driver then moves
@@ -2029,7 +2038,6 @@ size_t llama_context::lm_headroom(uint32_t n_tokens_all) const {
 // So the cache memory that the prefill does not use is given back before the free memory runs out
 void llama_context::lm_watch_memory(uint32_t n_tokens_all) {
     static constexpr int64_t interval_us = 50000;
-    static constexpr size_t  slack       = 160ull*1024*1024; // the part of the margin that the pools may take
 
     if (!lm.stage_lent) {
         return;
@@ -2045,7 +2053,7 @@ void llama_context::lm_watch_memory(uint32_t n_tokens_all) {
     ggml_backend_dev_memory(ggml_backend_buft_get_device(lm.stage_buft), &free, &total);
 
     const size_t need = lm_headroom(n_tokens_all);
-    if (free + slack < need) {
+    if (free + llama_lm_slack < need) {
         llama_lm_make_room(lm.stage_buft, need);
     }
 }
@@ -2139,7 +2147,7 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
     bool   in_cache   = false;
     size_t cache_size = 0;
     if (moe_cache) {
-        in_cache = moe_cache->lend(buft, stage_size) != nullptr;
+        in_cache = moe_cache->can_lend(buft, stage_size);
         if (!in_cache) {
             const char * env = getenv("LLAMA_LM_RING");
             if (env == nullptr || atoi(env) != 0) {
@@ -2494,8 +2502,10 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
         // if the cache memory holds two ranges, the next range uploads to the second while the current one computes
         // (only two: lm_end() restores the cache memory the ring used); LLAMA_LM_RING=0 turns this off
         const char * env = getenv("LLAMA_LM_RING");
+        const size_t headroom  = lm_headroom(n_tokens_all);
+        const size_t keep_free = headroom - std::min(headroom, llama_lm_slack);
         if (env == nullptr || atoi(env) != 0) {
-            lm.stage = moe_cache->lend(lm.stage_buft, 2*lm.stage_size);
+            lm.stage = moe_cache->lend(lm.stage_buft, 2*lm.stage_size, keep_free, false);
             if (lm.stage) {
                 lm.stage_lent = true;
                 lm.ring_cache = true;
@@ -2505,7 +2515,7 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
             }
         }
         if (!lm.stage) {
-            lm.stage = moe_cache->lend(lm.stage_buft, lm.stage_size);
+            lm.stage = moe_cache->lend(lm.stage_buft, lm.stage_size, keep_free);
             if (lm.stage) {
                 moe_cache->lent_use(lm.stage_size);
             }

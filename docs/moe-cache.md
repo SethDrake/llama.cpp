@@ -26,7 +26,7 @@ Per-expert scales (NVFP4 `.scale` tensors, one value per expert) are pinned in o
 
 ## Elastic memory
 
-`--moe-cache-elastic` reserves the address range of the largest cache and maps device memory into it as the free memory allows, keeping `LLAMA_MOE_CACHE_MARGIN_MIB` (default 512) free. It grows when memory frees up and gives memory back when it runs low, to an elastic KV cache (`--kv-elastic`) or other processes. After another process took memory, the cache grows again only once that memory stayed free for 10 seconds of generation. It never shrinks below the slots that a 32-token ubatch may need; if the memory is short even then, it logs a warning. The two flags go together: on Qwen4-35B-A3B with 256K context the cache grew from 7168 to 11070 MiB and generation after a 30K prompt went from 86-91 to 97 t/s.
+`--moe-cache-elastic` reserves the address range of the largest cache and maps device memory into it as the free memory allows, keeping `LLAMA_MOE_CACHE_MARGIN_MIB` (default 512) free. It grows when memory frees up and gives memory back when it runs low, to an elastic KV cache (`--kv-elastic`) or other processes. After another process took memory, the cache grows again only once that memory stayed free for 10 seconds of generation. It never shrinks below the slots that a 32-token ubatch may need; if the memory is short even then, it logs a warning. Only during a layer-major prefill, which does not read the cache, it goes lower: the memory that the prefill does not need is given back and the cached experts are uploaded again after the batch. The two flags go together: on Qwen4-35B-A3B with 256K context the cache grew from 7168 to 11070 MiB and generation after a 30K prompt went from 86-91 to 97 t/s.
 
 ## Expert scales on the CPU
 
