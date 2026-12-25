@@ -82,6 +82,9 @@ struct common_cpu_params {
 int32_t common_cpu_get_num_physical_cores();
 int32_t common_cpu_get_num_math();
 
+// physical memory in bytes that new allocations can take without swapping, 0 if unknown
+uint64_t common_ram_available();
+
 //
 // Common params
 //
@@ -673,6 +676,7 @@ struct common_params {
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    bool    cache_ram_guard     = false; // shrink the prompt cache and drop checkpoints while the system is short of RAM
     int32_t prefix_cache_mib    = 0;     // snapshots of the prompt prefixes shared by conversations, 0 = disabled
     int32_t prefix_min_tokens   = 4096;  // the shortest shared prefix worth a snapshot
 

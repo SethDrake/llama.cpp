@@ -57,6 +57,35 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     return res;
 }
 
+size_t server_prompt::trim_checkpoints(size_t n_max) {
+    if (checkpoints.size() <= n_max) {
+        return 0;
+    }
+
+    const size_t n_drop = checkpoints.size() - n_max;
+
+    auto it_keep = checkpoints.end();
+    if (n_max > 0) {
+        for (auto it = checkpoints.begin(); it != checkpoints.end(); ++it) {
+            if ((*it)->n_tokens <= n_tokens_user) {
+                it_keep = it;
+            }
+        }
+    }
+
+    auto it = checkpoints.begin();
+    for (size_t n = 0; n < n_drop; ) {
+        if (it == it_keep) {
+            ++it;
+            continue;
+        }
+        it = checkpoints.erase(it);
+        ++n;
+    }
+
+    return n_drop;
+}
+
 //
 // server_prompt_cache
 //
@@ -81,7 +110,61 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+size_t server_prompt_cache::size_without(const server_prompt_cache_state * next) const {
+    size_t res = 0;
+
+    for (const auto & state : states) {
+        if (&state != next) {
+            res += state.size();
+        }
+    }
+
+    return res;
+}
+
+void server_prompt_cache::trim(size_t size_max, const server_prompt_cache_state * next) {
+    size_t n = 0;
+
+    for (auto & state : states) {
+        if (size_without(next) <= size_max) {
+            break;
+        }
+        if (&state != next) {
+            n += state.prompt.trim_checkpoints(n_checkpoints_full);
+        }
+    }
+
+    if (n > 0) {
+        SRV_TRC(" - cache is full, dropped %zu context checkpoints of the cached prompts\n", n);
+    }
+}
+
+bool server_prompt_cache::evict(size_t size_max, bool evict_long, const server_prompt_cache_state * next) {
+    const auto find_oldest = [&](bool any_length) {
+        return std::find_if(states.begin(), states.end(), [&](const auto & state) {
+            return &state != next && (any_length || state.prompt.n_tokens() < n_tokens_short);
+        });
+    };
+
+    while (size_without(next) > size_max) {
+        auto it = find_oldest(false);
+        if (it == states.end() && evict_long) {
+            it = find_oldest(true);
+        }
+        if (it == states.end()) {
+            return false;
+        }
+
+        SRV_WRN(" - cache size limit reached, removing oldest entry (%d tokens, size = %.3f MiB)\n",
+                it->prompt.n_tokens(), it->size() / (1024.0 * 1024.0));
+
+        states.erase(it);
+    }
+
+    return true;
+}
+
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, const server_prompt_cache_state * next) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -92,16 +175,28 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
+    server_prompt prompt_new = prompt.clone();
+
     // calculate checkpoints size to see if it will fit with the prompt
-    size_t checkpoints_size = 0;
-    for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += ckpt->size();
+    const auto get_size_new = [&]() {
+        size_t res = state_size_tgt + state_size_dft;
+        for (const auto & ckpt : prompt_new.checkpoints) {
+            res += ckpt->size();
+        }
+        return res;
+    };
+
+    size_t state_size_new = get_size_new();
+
+    const bool is_short = prompt.n_tokens() < n_tokens_short;
+
+    if (limit_size > 0 && state_size_new > limit_size) {
+        prompt_new.trim_checkpoints(n_checkpoints_full);
+        state_size_new = get_size_new();
     }
 
-    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
-
     // skip over-limit entries to avoid disturbing the cache
-    if (limit_size > 0 && state_size_new > limit_size) {
+    if (limit_size > 0 && state_size_new > (is_short ? limit_size : std::max(limit_size, limit_size_max))) {
         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
                 state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
         return nullptr;
@@ -122,11 +217,20 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
-        while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
+        const auto get_size_max = [&]() {
+            return limit_size > state_size_new ? limit_size - state_size_new : 0;
+        };
 
-            states.pop_front();
+        trim(get_size_max(), next);
+
+        if (size_without(next) > get_size_max()) {
+            prompt_new.trim_checkpoints(n_checkpoints_full);
+            state_size_new = get_size_new();
+        }
+
+        if (!evict(get_size_max(), !is_short, next)) {
+            SRV_TRC(" - no room for a short prompt (%d tokens) next to the longer ones, skipping\n", prompt.n_tokens());
+            return nullptr;
         }
     }
 
@@ -140,21 +244,21 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
 
-        limit_size = std::max<size_t>(1, 0.4*size());
+        limit_size     = std::max<size_t>(1, 0.4*size());
+        limit_size_max = limit_size;
 
         SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
 
-        update();
+        // do not remove the entry that is about to be loaded, the caller updates the cache after that
+        if (next == nullptr) {
+            update();
+        }
 
         return nullptr;
     }
 
     states.push_back({
-        /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
-            /*.lora        =*/ prompt.lora,
-        },
+        /*.prompt =*/ std::move(prompt_new),
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
@@ -276,11 +380,17 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
 void server_prompt_cache::update() {
     if (limit_size > 0) {
-        while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
+        trim(limit_size, nullptr);
 
-            states.pop_front();
+        // the last long prompt is removed after all the others, and only when it is over limit_size_max
+        size_t size_last = 0;
+        for (const auto & state : states) {
+            if (state.prompt.n_tokens() >= n_tokens_short) {
+                size_last = state.size();
+            }
         }
+
+        evict(std::max(limit_size, std::min(limit_size_max, size_last)), true, nullptr);
     }
 
     // average size per token
@@ -305,6 +415,61 @@ void server_prompt_cache::update() {
         SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",
                 (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(), state.size() / (1024.0 * 1024.0));
     }
+}
+
+//
+// server_ram_guard
+//
+
+bool server_ram_guard::update(int64_t t_ms, uint64_t avail, size_t used) {
+    if (avail == 0) {
+        return false;
+    }
+
+    // true if the condition has held for t_hold
+    const auto held = [t_ms](bool cond, int64_t & t_since, int64_t t_hold) {
+        if (!cond) {
+            t_since = -1;
+            return false;
+        }
+        if (t_since < 0) {
+            t_since = t_ms;
+        }
+        return t_ms - t_since >= t_hold;
+    };
+
+    bool changed = false;
+
+    if (held(avail < avail_low, t_low, t_hold_ms)) {
+        // count from what the cache holds: lowering a limit that is not reached frees nothing
+        const size_t cur = limit_size == 0 ? used : std::min(limit_size, used);
+
+        size_t limit_new = std::max(limit_floor, cur > limit_step ? cur - limit_step : 0);
+        if (limit_size > 0) {
+            limit_new = std::min(limit_new, limit_size);
+        }
+
+        if (limit_new != limit_size) {
+            limit_size = limit_new;
+            changed    = true;
+        }
+
+        // see what this step has freed before the next one
+        t_low = t_ms;
+    }
+
+    if (held(avail < avail_critical, t_critical, t_hold_ms) && !few_checkpoints) {
+        few_checkpoints = true;
+        changed         = true;
+    }
+
+    if (held(avail > avail_high, t_high, t_restore_ms) && active()) {
+        limit_size      = limit_size_max;
+        few_checkpoints = false;
+        changed         = true;
+    }
+
+    return changed;
 }
 
 //
@@ -434,6 +599,7 @@ server_prompt_cache_state * server_prefix_cache::alloc(const server_prompt & pro
             /*.tokens      =*/ prompt.tokens.clone(),
             /*.checkpoints =*/ {},
             /*.lora        =*/ prompt.lora,
+            /*.n_tokens_user =*/ -1,
         },
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),

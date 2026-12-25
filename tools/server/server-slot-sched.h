@@ -28,20 +28,31 @@ struct server_prompt {
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
+    // where the last user message starts, -1 = unknown
+    // a chat template may drop the reasoning of the previous turn, the next prompt then branches off after this point
+    int32_t n_tokens_user = -1;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        n_tokens_user = -1;
     }
 
     int n_tokens() const {
         return tokens.size();
     }
 
+    // drop the oldest checkpoints beyond n_max, returns how many
+    // the last one that is not past the start of the last user message is dropped only when n_max is 0
+    // the memory of a checkpoint is freed when the prompt cache does not hold it either
+    size_t trim_checkpoints(size_t n_max);
+
     server_prompt clone() const {
         return server_prompt {
             tokens.clone(),
             checkpoints,
             lora,
+            n_tokens_user,
         };
     }
 
@@ -78,15 +89,31 @@ struct server_prompt_cache_state {
 };
 
 struct server_prompt_cache {
+    // a shorter prompt is cheap to process again, so it never pushes out a longer one
+    static constexpr int n_tokens_short = 2048;
+
+    // when the cache is full, the entries lose all but this many checkpoints before any entry is removed
+    static constexpr size_t n_checkpoints_full = 2;
+
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
+        set_limit(1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib));
         this->limit_tokens = limit_tokens;
+    }
+
+    // the configured limit in bytes, 0 = no limit
+    // to lower the limit for a while, change just limit_size
+    void set_limit(size_t size) {
+        limit_size     = size;
+        limit_size_max = size > 0 ? size : SIZE_MAX;
     }
 
     std::list<server_prompt_cache_state> states;
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
+
+    // in bytes, the last long prompt may take this much on its own when limit_size is lowered for a while
+    size_t limit_size_max = SIZE_MAX;
 
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
@@ -95,7 +122,9 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    // a new entry for `prompt` with empty state buffers of these sizes, nullptr if it is not worth it or does not fit
+    // next: the entry that is loaded right after this one is saved, it stays and does not count towards the limit
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, const server_prompt_cache_state * next = nullptr);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
@@ -108,6 +137,68 @@ struct server_prompt_cache {
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     void update();
+
+private:
+    // the functions below bring the size of the entries other than `next` down to `size_max`
+
+    size_t size_without(const server_prompt_cache_state * next) const;
+
+    // drop checkpoints, the oldest entries first
+    void trim(size_t size_max, const server_prompt_cache_state * next);
+
+    // remove entries: the short prompts first, then the long ones if `evict_long`, the oldest first
+    // returns false if that is not enough
+    bool evict(size_t size_max, bool evict_long, const server_prompt_cache_state * next);
+};
+
+// decides how much RAM the prompt cache and the context checkpoints may take while other programs need it
+// only makes decisions, the caller applies `limit_size` and `n_checkpoints_max()`
+struct server_ram_guard {
+    static constexpr uint64_t GiB = 1024ull*1024ull*1024ull;
+
+    static constexpr uint64_t avail_low      = 4*GiB; // lower the cache limit below this
+    static constexpr uint64_t avail_critical = 2*GiB; // also keep only the last checkpoints below this
+    static constexpr uint64_t avail_high     = 8*GiB; // return the limits above this
+
+    static constexpr int64_t t_hold_ms    =  2*1000; // a shortage must last this long, also between two steps
+    static constexpr int64_t t_restore_ms = 60*1000;
+    static constexpr int64_t t_check_ms   =     500;
+
+    static constexpr size_t limit_floor = 1*GiB;
+    static constexpr size_t limit_step  = 1*GiB;
+
+    static constexpr size_t n_checkpoints_low = 2;
+
+    // limit_size: the configured limit of the prompt cache in bytes, 0 = no limit
+    explicit server_ram_guard(size_t limit_size = 0) : limit_size(limit_size), limit_size_max(limit_size) {}
+
+    // the limit of the prompt cache for now, in bytes, 0 = no limit
+    size_t limit_size;
+
+    // the shortage is critical, keep only the last checkpoints
+    bool few_checkpoints = false;
+
+    // is anything lowered now
+    bool active() const {
+        return few_checkpoints || limit_size != limit_size_max;
+    }
+
+    size_t n_checkpoints_max(size_t n_configured) const {
+        return few_checkpoints && n_configured > n_checkpoints_low ? n_checkpoints_low : n_configured;
+    }
+
+    // avail: available RAM in bytes, 0 = unknown, then nothing is decided
+    // used: the current size of the prompt cache in bytes
+    // returns true if a decision has changed
+    bool update(int64_t t_ms, uint64_t avail, size_t used);
+
+private:
+    size_t limit_size_max;
+
+    // since when the available RAM is past the threshold, -1 = it is not
+    int64_t t_low      = -1;
+    int64_t t_critical = -1;
+    int64_t t_high     = -1;
 };
 
 // snapshots of the prompt prefixes that different conversations share (the tools and the system prompt of an agent

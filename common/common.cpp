@@ -79,6 +79,26 @@ common_time_meas::~common_time_meas() {
 // CPU utils
 //
 
+uint64_t common_ram_available() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        return status.ullAvailPhys;
+    }
+#elif defined(__linux__)
+    std::ifstream meminfo("/proc/meminfo");
+    std::string line;
+    while (std::getline(meminfo, line)) {
+        unsigned long long kib = 0;
+        if (sscanf(line.c_str(), "MemAvailable: %llu kB", &kib) == 1) {
+            return (uint64_t) kib * 1024;
+        }
+    }
+#endif
+    return 0;
+}
+
 int32_t common_cpu_get_num_physical_cores() {
 #if defined(_AIX)
     int32_t logical_cpus = _system_configuration.ncpus;

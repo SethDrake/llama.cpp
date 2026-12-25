@@ -352,7 +352,8 @@ struct server_slot {
 
     server_prompt prompt;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    // next: the cached prompt that is loaded into the slot right after this, see server_prompt_cache::alloc
+    bool prompt_save(server_prompt_cache & prompt_cache, const server_prompt_cache_state * next = nullptr) const {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -367,7 +368,7 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, next);
         if (cur == nullptr) {
             return false;
         }
@@ -1220,6 +1221,9 @@ private:
     // nullptr if disabled
     std::unique_ptr<server_prefix_cache> prefix_cache;
 
+    server_ram_guard ram_guard;
+    int64_t t_ram_check = 0; // last check of the available RAM, ms
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1722,6 +1726,8 @@ private:
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
+        ram_guard = server_ram_guard(prompt_cache ? prompt_cache->limit_size : 0);
+
         if (params_base.prefix_cache_mib > 0) {
             SRV_INF("prefix cache is enabled, size limit: %d MiB, shortest prefix: %d tokens\n",
                     params_base.prefix_cache_mib, params_base.prefix_min_tokens);
@@ -1768,6 +1774,9 @@ private:
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
+        });
+        queue_tasks.on_idle([this]() {
+            check_ram();
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -1948,9 +1957,13 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
-
         const auto lora = get_task_lora(task);
+
+        // look for the prompt to load first, saving the current one must not push it out
+        int lcp = 0;
+        const auto it_next = prompt_cache->find_better(slot.prompt, task.tokens, lora, lcp);
+
+        slot.prompt_save(*prompt_cache, it_next != prompt_cache->states.cend() ? &*it_next : nullptr);
 
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
@@ -1971,6 +1984,65 @@ private:
         prompt_cache->update();
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+    }
+
+    // give RAM back to the system while it is short of it, see server_ram_guard
+    // must not run while a batch is being built: it may drop the checkpoints of a running task
+    void check_ram() {
+        if (!params_base.cache_ram_guard) {
+            return;
+        }
+
+        const int64_t t_now = ggml_time_ms();
+        if (t_now - t_ram_check < server_ram_guard::t_check_ms) {
+            return;
+        }
+        t_ram_check = t_now;
+
+        const uint64_t avail    = common_ram_available();
+        const size_t   used_old = prompt_cache ? prompt_cache->size() : 0;
+
+        const bool changed = ram_guard.update(t_now, avail, used_old);
+
+        // the checkpoints also return with a prompt from the cache or from a slot file, so do not wait for a change
+        size_t n_trimmed = 0;
+        if (ram_guard.few_checkpoints) {
+            const size_t n_max = ram_guard.n_checkpoints_max(params_base.n_ctx_checkpoints);
+
+            for (auto & slot : slots) {
+                n_trimmed += slot.prompt.trim_checkpoints(n_max);
+            }
+            if (prompt_cache) {
+                for (auto & state : prompt_cache->states) {
+                    n_trimmed += state.prompt.trim_checkpoints(n_max);
+                }
+            }
+        }
+
+        if (!changed) {
+            return;
+        }
+
+        if (prompt_cache) {
+            // a failed allocation may have lowered the limit further, only a restore raises it
+            const size_t limit_cur = prompt_cache->limit_size;
+            prompt_cache->limit_size = ram_guard.active() && limit_cur > 0 ?
+                std::min(limit_cur, ram_guard.limit_size) : ram_guard.limit_size;
+            if (!ram_guard.active()) {
+                prompt_cache->set_limit(ram_guard.limit_size);
+            }
+            prompt_cache->update();
+        }
+
+        const double mib = 1024.0 * 1024.0;
+
+        if (ram_guard.active()) {
+            SRV_WRN("low on RAM (%.0f MiB available): prompt cache %.0f -> %.0f MiB, limit %.0f MiB, context checkpoints per prompt: %zu, dropped %zu\n",
+                    avail / mib, used_old / mib, (prompt_cache ? prompt_cache->size() : 0) / mib, (prompt_cache ? prompt_cache->limit_size : 0) / mib,
+                    ram_guard.n_checkpoints_max(params_base.n_ctx_checkpoints), n_trimmed);
+        } else {
+            SRV_INF("RAM is available again (%.0f MiB): the limits of the prompt cache and of the context checkpoints are restored\n", avail / mib);
+        }
     }
 
     // return true if at least one slot has been cleared
@@ -2814,14 +2886,11 @@ private:
             ++it;
         }
 
-        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
-
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+        // make room for the new checkpoint, if needed
+        const size_t n_max = ram_guard.n_checkpoints_max(params_base.n_ctx_checkpoints);
+        const size_t n_old = slot.prompt.trim_checkpoints(n_max > 0 ? n_max - 1 : 0);
+        if (n_old > 0) {
+            SLT_WRN(slot, "erasing old context checkpoints (%zu, max %zu)\n", n_old, n_max);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -3671,6 +3740,8 @@ private:
             SRV_INF("avg t_sampl       = %f ms\n", (double) t_sampl / n_sampl / 1000.0);
         }
 #endif
+
+        check_ram();
 
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
@@ -4582,6 +4653,8 @@ private:
 
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
+
+                    slot.prompt.n_tokens_user = last_user_pos;
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 

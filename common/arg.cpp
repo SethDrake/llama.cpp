@@ -1713,6 +1713,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--cache-ram-guard"},
+        {"--no-cache-ram-guard"},
+        string_format("while the system is short of RAM, lower the limit of the prompt cache step by step down to 1 GiB (less than "
+            "4 GiB available) and keep only 2 context checkpoints per prompt (less than 2 GiB); the limits return "
+            "after a minute with more than 8 GiB available (default: %s, Windows and Linux only)", params.cache_ram_guard ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_ram_guard = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RAM_GUARD").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--prefix-cache-mib"}, "N",
         string_format("RAM in MiB for snapshots of the prompt prefixes that conversations share, e.g. the tools and the "
             "system prompt of an agent harness; a new conversation starts from a snapshot instead of processing "

@@ -530,6 +530,297 @@ static void test_server_prefix_cache(testing & t) {
     });
 }
 
+static void test_server_prompt_cache(testing & t) {
+    const size_t mib = 1024*1024;
+
+    const std::vector<common_adapter_lora_info> no_lora;
+
+    // n tokens that start with `first`, checkpoints of 1 MiB at the given numbers of tokens
+    const auto make = [](llama_token first, int n, const std::vector<int64_t> & ckpts, int32_t n_tokens_user = -1) {
+        llama_tokens toks(n);
+        for (int i = 0; i < n; ++i) {
+            toks[i] = first + i;
+        }
+
+        server_prompt res;
+        res.tokens        = server_tokens(toks, false);
+        res.n_tokens_user = n_tokens_user;
+        for (const int64_t n_tokens : ckpts) {
+            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            ckpt->update_pos(n_tokens, n_tokens - 1, n_tokens - 1);
+            ckpt->data_tgt.resize(1024*1024);
+            res.checkpoints.push_back(std::move(ckpt));
+        }
+        return res;
+    };
+
+    const auto ckpts_of = [](const server_prompt & prompt) {
+        std::vector<int64_t> res;
+        for (const auto & ckpt : prompt.checkpoints) {
+            res.push_back(ckpt->n_tokens);
+        }
+        return res;
+    };
+
+    using ckpts = std::vector<int64_t>;
+
+    const llama_token A = 100000;
+    const llama_token B = 200000;
+    const llama_token S = 300000;
+
+    t.test("trim keeps the last user message", [&](testing & t) {
+        auto p = make(A, 100, {10, 40, 60, 70, 80}, 45);
+        t.assert_equal("dropped", (size_t) 3, p.trim_checkpoints(2));
+        t.assert_true ("user message and the end", ckpts_of(p) == ckpts{40, 80});
+        t.assert_equal("one", (size_t) 1, p.trim_checkpoints(1));
+        t.assert_true ("user message", ckpts_of(p) == ckpts{40});
+        t.assert_equal("none", (size_t) 1, p.trim_checkpoints(0));
+        t.assert_true ("empty", p.checkpoints.empty());
+
+        p = make(A, 100, {10, 40, 60, 70, 80}, 80);
+        p.trim_checkpoints(2);
+        t.assert_true ("user message at the end", ckpts_of(p) == ckpts{70, 80});
+
+        p = make(A, 100, {10, 40, 60}, 5);
+        p.trim_checkpoints(2);
+        t.assert_true ("no checkpoint before the user message", ckpts_of(p) == ckpts{40, 60});
+
+        p = make(A, 100, {10, 40}, 45);
+        t.assert_true ("copied", p.clone().n_tokens_user == 45);
+        p.clear();
+        t.assert_equal("cleared", -1, p.n_tokens_user);
+    });
+
+    // a conversation, a side request, back to the conversation: the sizes measured with a real model, 1/10
+    t.test("the prompt to load is not pushed out", [&](testing & t) {
+        for (const int limit : {102, 204}) {
+            server_prompt_cache cache(limit, 262144);
+
+            const auto chat = make(A, 27000, {300, 22000, 26000, 26900, 26950, 26990}, 26900);
+            const auto side = make(S, 140, {40, 70}, 40);
+
+            t.assert_true("chat saved", cache.alloc(chat, 90*mib, 0) != nullptr);
+
+            int lcp = 0;
+            const auto it = cache.find_better(side, make(A, 27100, {}).tokens, no_lora, lcp);
+            t.assert_true("chat found", it != cache.states.cend() && lcp == 27000);
+
+            t.assert_true ("side saved", cache.alloc(side, 40*mib, 0, &*it) != nullptr);
+            t.assert_equal("both are there", (size_t) 2, cache.states.size());
+            t.assert_true ("the chat is untouched", ckpts_of(cache.states.front().prompt) == ckpts_of(chat));
+
+            // loaded into the slot, then saved again for the next side request
+            cache.states.pop_front();
+            cache.update();
+            const auto chat2 = make(A, 27200, {300, 22000, 26000, 26900, 27050, 27190}, 27050);
+            t.assert_true("chat saved again", cache.alloc(chat2, 95*mib, 0) != nullptr);
+            t.assert_equal("within the limit", true, cache.size() <= limit*mib);
+            t.assert_equal("the chat is the last one", 27200, cache.states.back().prompt.n_tokens());
+        }
+    });
+
+    t.test("a short prompt does not push out a long one", [&](testing & t) {
+        server_prompt_cache cache(20, 262144);
+
+        t.assert_true("long",  cache.alloc(make(A, 5000, {100, 200, 300, 400}), 10*mib, 0) != nullptr);
+        t.assert_true("short", cache.alloc(make(S, 100, {}), 5*mib, 0) != nullptr);
+        t.assert_true("a short one replaces a short one", cache.alloc(make(S + 1000, 100, {}), 7*mib, 0) != nullptr);
+        t.assert_equal("two entries", (size_t) 2, cache.states.size());
+        t.assert_true("checkpoints dropped first", ckpts_of(cache.states.front().prompt) == ckpts{300, 400});
+
+        t.assert_true("skipped", cache.alloc(make(S + 2000, 100, {}), 9*mib, 0) == nullptr);
+        t.assert_true("the long one stays", !cache.states.empty() && cache.states.front().prompt.n_tokens() == 5000);
+
+        // a long one takes the place of the short ones, then of the oldest long one
+        t.assert_true("fits", cache.alloc(make(S + 3000, 100, {}), 6*mib, 0) != nullptr);
+        t.assert_true("long 2", cache.alloc(make(B, 4000, {}), 7*mib, 0) != nullptr);
+        t.assert_equal("no short ones", (size_t) 2, cache.states.size());
+        t.assert_true("long 3", cache.alloc(make(B + 10000, 4000, {}), 10*mib, 0) != nullptr);
+        t.assert_equal("the oldest long one removed", 4000, cache.states.front().prompt.n_tokens());
+    });
+
+    t.test("a lowered limit keeps the last long prompt", [&](testing & t) {
+        server_prompt_cache cache(40, 262144);
+
+        t.assert_true("chat 1", cache.alloc(make(A, 5000, {}), 15*mib, 0) != nullptr);
+        t.assert_true("chat 2", cache.alloc(make(B, 6000, {100, 200, 300}), 15*mib, 0) != nullptr);
+        t.assert_true("side",   cache.alloc(make(S, 100, {}), 1*mib, 0) != nullptr);
+
+        cache.limit_size = 10*mib;
+        cache.update();
+        t.assert_equal("one entry", (size_t) 1, cache.states.size());
+        t.assert_equal("the last chat", 6000, cache.states.back().prompt.n_tokens());
+        t.assert_true ("without the extra checkpoints", ckpts_of(cache.states.back().prompt) == ckpts{200, 300});
+
+        // over the lowered limit but within the configured one
+        t.assert_true ("chat 3", cache.alloc(make(A, 7000, {100, 200, 300}), 30*mib, 0) != nullptr);
+        t.assert_equal("alone", (size_t) 1, cache.states.size());
+        t.assert_equal("32 MiB", 32*mib, cache.size());
+        cache.update();
+        t.assert_equal("stays", (size_t) 1, cache.states.size());
+
+        t.assert_true ("short over the lowered limit", cache.alloc(make(S, 100, {}), 11*mib, 0) == nullptr);
+        t.assert_true ("over the configured limit",    cache.alloc(make(B, 9000, {}), 41*mib, 0) == nullptr);
+        t.assert_equal("untouched", 7000, cache.states.back().prompt.n_tokens());
+
+        // checkpoints do not keep a prompt out of the cache
+        cache.set_limit(40*mib);
+        t.assert_true ("trimmed to fit", cache.alloc(make(B, 9000, {100, 200, 300, 400}), 38*mib, 0) != nullptr);
+        t.assert_equal("40 MiB", 40*mib, cache.size());
+    });
+
+    t.test("no limit", [&](testing & t) {
+        server_prompt_cache cache(0, 0);
+
+        for (int i = 0; i < 3; ++i) {
+            t.assert_true("saved", cache.alloc(make(A + 10000*i, 3000, {100, 200, 300}), 10*mib, 0) != nullptr);
+        }
+        cache.update();
+        t.assert_equal("all kept", 39*mib, cache.size());
+    });
+}
+
+static void test_server_ram_guard(testing & t) {
+    const uint64_t GiB = server_ram_guard::GiB;
+
+    t.test("steps down to the floor", [&](testing & t) {
+        server_ram_guard guard(8*GiB);
+
+        t.assert_true ("enough RAM",          !guard.update(0,    5*GiB, 4*GiB));
+        t.assert_true ("just became low",     !guard.update(1000, 3*GiB, 4*GiB));
+        t.assert_true ("low for 1.9 s",       !guard.update(2900, 3*GiB, 4*GiB));
+        t.assert_true ("low for 2 s",          guard.update(3000, 3*GiB, 4*GiB));
+        t.assert_equal("a step from the used size", (size_t) (3*GiB), guard.limit_size);
+        t.assert_true ("active",               guard.active());
+        t.assert_true ("waits after a step",  !guard.update(4900, 3*GiB, 3*GiB));
+        t.assert_true ("second step",          guard.update(5000, 3*GiB, 3*GiB));
+        t.assert_equal("2 GiB", (size_t) (2*GiB), guard.limit_size);
+        t.assert_true ("third step",           guard.update(7000, 3*GiB, 2*GiB));
+        t.assert_equal("floor", (size_t) (1*GiB), guard.limit_size);
+        t.assert_true ("not below the floor", !guard.update(9000, 3*GiB, 1*GiB));
+        t.assert_true ("checkpoints stay",    !guard.few_checkpoints);
+    });
+
+    t.test("a short dip changes nothing", [&](testing & t) {
+        server_ram_guard guard(8*GiB);
+
+        bool changed = false;
+        for (int64_t ms = 0; ms < 60000; ms += 500) {
+            changed |= guard.update(ms, ms % 2000 == 0 ? 5*GiB : 1*GiB, 8*GiB);
+        }
+        t.assert_true("no decision", !changed && !guard.active());
+    });
+
+    t.test("a small cache is not allowed to grow", [&](testing & t) {
+        server_ram_guard guard(8*GiB);
+
+        guard.update(0, 3*GiB, GiB/2);
+        t.assert_true ("changed", guard.update(2000, 3*GiB, GiB/2));
+        t.assert_equal("floor", (size_t) (1*GiB), guard.limit_size);
+    });
+
+    t.test("limit below the floor", [&](testing & t) {
+        server_ram_guard guard(GiB/2);
+
+        guard.update(0, 3*GiB, GiB/2);
+        t.assert_true ("no decision", !guard.update(2000, 3*GiB, GiB/2));
+        t.assert_equal("as configured", (size_t) (GiB/2), guard.limit_size);
+    });
+
+    t.test("no limit", [&](testing & t) {
+        server_ram_guard guard(0);
+
+        guard.update(0, 3*GiB, 6*GiB);
+        t.assert_true ("changed", guard.update(2000, 3*GiB, 6*GiB));
+        t.assert_equal("limited", (size_t) (5*GiB), guard.limit_size);
+
+        guard.update(3000, 9*GiB, 5*GiB);
+        t.assert_true ("restored", guard.update(63000, 9*GiB, 5*GiB));
+        t.assert_equal("no limit again", (size_t) 0, guard.limit_size);
+    });
+
+    t.test("critical and back", [&](testing & t) {
+        server_ram_guard guard(2*GiB);
+
+        t.assert_equal("configured checkpoints", (size_t) 32, guard.n_checkpoints_max(32));
+
+        guard.update(0, 1*GiB, 2*GiB);
+        t.assert_true ("changed",         guard.update(2000, 1*GiB, 2*GiB));
+        t.assert_true ("few checkpoints", guard.few_checkpoints);
+        t.assert_equal("two",  (size_t) 2, guard.n_checkpoints_max(32));
+        t.assert_equal("fewer configured", (size_t) 1, guard.n_checkpoints_max(1));
+        t.assert_equal("disabled", (size_t) 0, guard.n_checkpoints_max(0));
+
+        // between the thresholds nothing changes
+        t.assert_true ("5 GiB",           !guard.update( 10000, 5*GiB, 1*GiB));
+        t.assert_true ("8 GiB",           !guard.update(100000, 8*GiB, 1*GiB));
+        t.assert_true ("still lowered",    guard.few_checkpoints && guard.limit_size == 1*GiB);
+
+        // the minute starts again after a drop
+        t.assert_true ("high",            !guard.update(110000, 9*GiB, 1*GiB));
+        t.assert_true ("dropped",         !guard.update(150000, 7*GiB, 1*GiB));
+        t.assert_true ("high again",      !guard.update(160000, 9*GiB, 1*GiB));
+        t.assert_true ("59.5 s",          !guard.update(219500, 9*GiB, 1*GiB));
+        t.assert_true ("a minute",         guard.update(220000, 9*GiB, 1*GiB));
+        t.assert_true ("restored",        !guard.active() && guard.limit_size == 2*GiB);
+        t.assert_true ("nothing more",    !guard.update(290000, 9*GiB, 1*GiB));
+    });
+
+    t.test("unknown RAM", [&](testing & t) {
+        server_ram_guard guard(8*GiB);
+
+        guard.update(0, 0, 8*GiB);
+        t.assert_true("no decision", !guard.update(10000, 0, 8*GiB) && !guard.active());
+    });
+
+#if defined(_WIN32) || defined(__linux__)
+    t.assert_true("available RAM is known", common_ram_available() > 0);
+#endif
+
+    t.test("applied to the cache", [&](testing & t) {
+        const size_t mib = 1024*1024;
+
+        const auto add_ckpts = [](server_prompt & prompt, int n) {
+            for (int i = 0; i < n; ++i) {
+                auto ckpt = std::make_shared<common_prompt_checkpoint>();
+                ckpt->update_pos(10*(i + 1), 0, 10*(i + 1));
+                ckpt->data_tgt.resize(1024*1024);
+                prompt.checkpoints.push_back(std::move(ckpt));
+            }
+        };
+
+        server_prompt_cache cache(64, 1000);
+
+        server_prompt a;
+        a.tokens = server_tokens(llama_tokens{1, 2, 3}, false);
+        add_ckpts(a, 5);
+
+        server_prompt b;
+        b.tokens = server_tokens(llama_tokens{4, 5, 6}, false);
+
+        t.assert_true("a", cache.alloc(a, 10*mib, 0) != nullptr);
+        t.assert_true("b", cache.alloc(b, 10*mib, 0) != nullptr);
+        t.assert_equal("size", 25*mib, cache.size());
+
+        // the checkpoints are shared: they are freed when both the slot and the cache let them go
+        const std::weak_ptr<const common_prompt_checkpoint> oldest = a.checkpoints.front();
+
+        t.assert_equal("dropped in the cache", (size_t) 3, cache.states.front().prompt.trim_checkpoints(2));
+        t.assert_true ("held by the slot", !oldest.expired());
+        t.assert_equal("dropped in the slot", (size_t) 3, a.trim_checkpoints(2));
+        t.assert_true ("freed", oldest.expired());
+        t.assert_equal("the last ones stay", (int64_t) 40, a.checkpoints.front()->n_tokens);
+        t.assert_equal("nothing to drop", (size_t) 0, a.trim_checkpoints(2));
+        t.assert_equal("size without them", 22*mib, cache.size());
+
+        // a lower limit removes the oldest entries
+        cache.limit_size = 15*mib;
+        cache.update();
+        t.assert_equal("one entry", (size_t) 1, cache.states.size());
+        t.assert_equal("the newest", 10*mib, cache.size());
+    });
+}
+
 static void test_lora_helpers(testing & t) {
     // only pointer identity is used, never dereferenced
     auto * p0 = reinterpret_cast<llama_adapter_lora *>(0x10);
@@ -1227,6 +1518,8 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("server_prefix_cache", test_server_prefix_cache);
+    t.test("server_prompt_cache", test_server_prompt_cache);
+    t.test("server_ram_guard", test_server_ram_guard);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_response_terminate", test_server_response_terminate);
     t.test("decision_escape", test_decision_escape);
