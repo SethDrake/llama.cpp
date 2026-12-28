@@ -358,6 +358,11 @@ private:
     // copy the host experts of layers [il_start, il_end) to the staging buffer,
     // in ring mode also place the first layers of the next range in the free memory (lm.ahead, uploaded by the caller)
     void lm_stage(int32_t il_start, int32_t il_end);
+
+    // uploads host experts (staged copy <- experts) without paging them in: what is not in memory is read past the file cache
+    void lm_upload_direct(const std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> & uploads);
+    // makes room for the experts that the generation pages in after a prompt that lm_upload_direct() read
+    void lm_release_experts();
     // point lm.carry at the rows of the ubatch that starts at token_offset
     void lm_set_carry(int64_t token_offset, int64_t n_tokens);
     // remove the batch from the memory after a failed layer-major batch
@@ -446,6 +451,10 @@ private:
         // host experts the page-in read from the disk, candidates for llama_lm_page_out() once their range is staged
         // only the prefetch thread uses it while it runs
         std::vector<const ggml_tensor *> paged;
+
+        ggml_backend_buffer_ptr direct_buf;   // the read buffers of lm_upload_direct(), allocated on the first use
+        size_t                  n_direct = 0; // bytes of experts read past the file cache in the current batch
+        bool                    release = false; // lm_release_experts() is due before the next whole-model batch
 
         // the input data the first range computes for the later ones, filled while the graph inputs are set
         mutable llm_graph_lm_inputs inputs;

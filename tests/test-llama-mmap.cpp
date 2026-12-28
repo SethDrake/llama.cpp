@@ -3,15 +3,18 @@
 #include "../src/llama-mmap.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -285,6 +288,77 @@ static void check_page_out(testing & t, const std::filesystem::path & path) {
 #endif
 }
 
+static void check_read_direct(testing & t, const std::filesystem::path & path) {
+#if defined(_WIN32)
+    auto file = std::make_unique<llama_file>(path.string().c_str(), "rb");
+    llama_mmap mapping(file.get(), 0, false);
+    file.reset(); // the model closes its files after the load
+    const auto * data = static_cast<const uint8_t *>(mapping.addr());
+
+    if (!mapping.can_read_direct()) {
+        t.skip("unbuffered reads are unavailable for the test file");
+        return;
+    }
+
+    const size_t page = 4096;
+    std::vector<uint8_t> buf(4*1024*1024 + 3*page);
+
+    llama_page_in(data, test_file_size);
+    llama_page_out(data, test_file_size);
+    const size_t resident = resident_pages(data, test_file_size/page*page);
+
+    const std::pair<size_t, size_t> ranges[] = {
+        { 0, 1 }, { 0, page }, { 1, page + 1 }, { page - 1, page + 1 }, { 123457, 123457 + 4*1024*1024 },
+        { test_file_size - 1, test_file_size }, { test_file_size - 3*page - 5, test_file_size },
+    };
+    for (const auto & [first, last] : ranges) {
+        for (size_t shift : { 0, 1 }) {
+            const void * res = mapping.read_direct(buf.data() + shift, first, last - shift*(last - first > 1));
+            t.assert_true("direct read", res != nullptr && matches(res, first, last - first - shift*(last - first > 1)));
+        }
+    }
+    t.assert_true("empty range",         mapping.read_direct(buf.data(), 5, 5) == nullptr);
+    t.assert_true("past the end",        mapping.read_direct(buf.data(), 0, test_file_size + 1) == nullptr);
+
+    // several threads on the same mapping
+    std::atomic<size_t> n_ok { 0 };
+    std::vector<std::thread> threads;
+    const size_t chunk    = 1024*1024;
+    const size_t n_chunks = (test_file_size + chunk - 1)/chunk;
+    for (size_t ith = 0; ith < 4; ++ith) {
+        threads.emplace_back([&, ith] {
+            std::vector<uint8_t> own(chunk + 3*page);
+            for (size_t i = ith; i < n_chunks; i += 4) {
+                const size_t last = std::min(test_file_size, (i + 1)*chunk);
+                const void * res  = mapping.read_direct(own.data(), i*chunk, last);
+                n_ok += res != nullptr && matches(res, i*chunk, last - i*chunk);
+            }
+        });
+    }
+    for (auto & th : threads) {
+        th.join();
+    }
+    t.assert_equal("threads", n_chunks, n_ok.load());
+    t.assert_equal("the reads page nothing in", resident, resident_pages(data, test_file_size/page*page));
+
+    llama_page_in(data, test_file_size);
+    t.assert_true("resident", llama_page_resident(data + 1, test_file_size - 1));
+    llama_page_out(data + 8*1024*1024, 64*1024*4);
+    t.assert_true("a hole", !llama_page_resident(data, test_file_size));
+    t.assert_true("before the hole", llama_page_resident(data, 8*1024*1024));
+    t.assert_true("one byte", llama_page_resident(data, 1));
+
+    // the pages of a copy-on-write view are in memory for the device
+    void * view = mapping.map_copy(page, 5*page);
+    t.assert_true("copy view", view != nullptr && !mapping.can_read_direct());
+    mapping.unmap_copy(view);
+    t.assert_true("no copy view", mapping.can_read_direct());
+#else
+    (void) path;
+    t.skip("Windows only");
+#endif
+}
+
 int main() {
     testing t;
     temporary_file test_file;
@@ -296,5 +370,6 @@ int main() {
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
     t.test("llama_page_out", [&] (testing & t) { check_page_out(t, test_file.path); });
+    t.test("llama_mmap.read_direct", [&] (testing & t) { check_read_direct(t, test_file.path); });
     return t.summary();
 }

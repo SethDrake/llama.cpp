@@ -2621,6 +2621,17 @@ void * llama_model::map_copy(const void * first, const void * last) const {
     return nullptr;
 }
 
+const llama_mmap * llama_model::find_mapping(const void * first, const void * last, size_t & offs) const {
+    for (const auto & m : pimpl->mappings) {
+        const char * base = (const char *) m->addr();
+        if (base != nullptr && (const char *) first >= base && (const char *) last <= base + m->size()) {
+            offs = (const char *) first - base;
+            return m.get();
+        }
+    }
+    return nullptr;
+}
+
 void llama_model::unmap_copy(void * ptr) const {
     for (const auto & m : pimpl->mappings) {
         m->unmap_copy(ptr);

@@ -16,6 +16,7 @@
 
 struct llama_cparams;
 struct llama_ubatch;
+struct llama_mmap;
 struct llama_model_loader;
 struct llama_model;
 
@@ -1032,6 +1033,9 @@ struct llama_model {
     // returns the address of first in the view, or nullptr; release it with unmap_copy
     void * map_copy(const void * first, const void * last) const;
     void   unmap_copy(void * ptr) const;
+
+    // the file mapping of the model that holds [first, last) and the offset of first in the file, or nullptr
+    const llama_mmap * find_mapping(const void * first, const void * last, size_t & offs) const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

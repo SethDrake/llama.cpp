@@ -33,6 +33,7 @@
     #endif
     #include <malloc.h>
     #include <windows.h>
+    #include <psapi.h>
     #include <io.h>
 #endif
 
@@ -813,6 +814,7 @@ struct llama_mmap::impl {
     }
 #elif defined(_WIN32)
     HANDLE hMapping = nullptr;
+    HANDLE hDirect  = INVALID_HANDLE_VALUE; // for read_direct(), overlapped: a synchronous handle runs one read at a time
 
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         GGML_UNUSED(numa);
@@ -835,6 +837,10 @@ struct llama_mmap::impl {
             CloseHandle(hMapping);
             throw std::runtime_error(format("MapViewOfFile failed: %s", llama_format_win_err(error).c_str()));
         }
+
+        // optional: without the handle the file is only read through the mapping
+        hDirect = ReOpenFile(hFile, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
 
         if (prefetch > 0) {
 #if _WIN32_WINNT >= 0x602
@@ -897,7 +903,36 @@ struct llama_mmap::impl {
         }
     }
 
+    const void * read_direct(void * buf, size_t first, size_t last) const {
+        // the offset, the size and the address of an unbuffered read are multiples of the sector size;
+        // a disk with larger sectors fails the read
+        const size_t page  = 4096;
+        const size_t start = first & ~(page - 1);
+        const size_t len   = GGML_PAD(last, page) - start; // may go past the end of the file
+        if (hDirect == INVALID_HANDLE_VALUE || len > MAXDWORD) {
+            return nullptr;
+        }
+        char * dst = (char *) GGML_PAD((uintptr_t) buf, page);
+
+        OVERLAPPED ov = {};
+        ov.Offset     = (DWORD) (start & 0xffffffffu);
+        ov.OffsetHigh = (DWORD) ((uint64_t) start >> 32);
+        ov.hEvent     = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (ov.hEvent == NULL) {
+            return nullptr;
+        }
+        DWORD n_read = 0;
+        const bool ok = (ReadFile(hDirect, dst, (DWORD) len, NULL, &ov) || GetLastError() == ERROR_IO_PENDING) &&
+            GetOverlappedResult(hDirect, &ov, &n_read, TRUE);
+        CloseHandle(ov.hEvent);
+
+        return ok && n_read >= last - start ? dst + (first - start) : nullptr;
+    }
+
     ~impl() {
+        if (hDirect != INVALID_HANDLE_VALUE) {
+            CloseHandle(hDirect);
+        }
         for (const auto & v : copy_views) {
             UnmapViewOfFile(v.first);
         }
@@ -948,9 +983,22 @@ void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragme
 #if !defined(_POSIX_MAPPED_FILES) && defined(_WIN32)
 void * llama_mmap::map_copy(size_t first, size_t last) { return first < last && last <= pimpl->size ? pimpl->map_copy(first, last) : nullptr; }
 void   llama_mmap::unmap_copy(void * ptr) { pimpl->unmap_copy(ptr); }
+
+const void * llama_mmap::read_direct(void * buf, size_t first, size_t last) const {
+    return first < last && last <= pimpl->size ? pimpl->read_direct(buf, first, last) : nullptr;
+}
+bool llama_mmap::can_read_direct() const { return pimpl->hDirect != INVALID_HANDLE_VALUE && pimpl->copy_views.empty(); }
 #else
 void * llama_mmap::map_copy(size_t first, size_t last) { GGML_UNUSED(first); GGML_UNUSED(last); return nullptr; }
 void   llama_mmap::unmap_copy(void * ptr) { GGML_UNUSED(ptr); }
+
+const void * llama_mmap::read_direct(void * buf, size_t first, size_t last) const {
+    GGML_UNUSED(buf);
+    GGML_UNUSED(first);
+    GGML_UNUSED(last);
+    return nullptr;
+}
+bool llama_mmap::can_read_direct() const { return false; }
 #endif
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
@@ -1299,6 +1347,29 @@ size_t llama_page_out(const void * addr, size_t size) {
     GGML_UNUSED(addr);
     GGML_UNUSED(size);
     return 0;
+#endif
+}
+
+bool llama_page_resident(const void * addr, size_t size) {
+#if defined(_WIN32)
+    if (addr == nullptr || size == 0) {
+        return true;
+    }
+    // Windows reads and trims a file mapping in clusters
+    static constexpr size_t step = 64*1024;
+
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages((size - 1)/step + 2);
+    for (size_t i = 0; i < pages.size(); ++i) {
+        pages[i].VirtualAddress = (char *) const_cast<void *>(addr) + std::min(i*step, size - 1);
+    }
+    if (!K32QueryWorkingSetEx(GetCurrentProcess(), pages.data(), (DWORD) (pages.size()*sizeof(pages[0])))) {
+        return true;
+    }
+    return std::all_of(pages.begin(), pages.end(), [](const auto & p) { return p.VirtualAttributes.Valid != 0; });
+#else
+    GGML_UNUSED(addr);
+    GGML_UNUSED(size);
+    return true;
 #endif
 }
 

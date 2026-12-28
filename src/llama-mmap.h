@@ -63,6 +63,14 @@ struct llama_mmap {
     void * map_copy(size_t first, size_t last);
     void   unmap_copy(void * ptr);
 
+    // reads [first, last) of the file from the disk past the file cache, so that it takes no memory but buf (Windows only)
+    // buf holds at least last - first + 3*4096 bytes, of any alignment; returns the address of first in buf, or nullptr
+    // may be called from several threads at once
+    const void * read_direct(void * buf, size_t first, size_t last) const;
+
+    // false: read_direct() always fails, or the file is held in memory by a copy-on-write view
+    bool can_read_direct() const;
+
     static const bool SUPPORTED;
 
 private:
@@ -77,6 +85,9 @@ void llama_page_in(const void * addr, size_t size);
 // they stay cached until the memory is needed, and are then reused before the pages the process still holds
 // other memory and the pages locked in RAM are left alone; returns the bytes taken out
 size_t llama_page_out(const void * addr, size_t size);
+
+// true if [addr, addr + size) is in the working set of the process, checked for one page in 64 KiB; always true if unknown (not Windows)
+bool llama_page_resident(const void * addr, size_t size);
 
 // the physical memory available without paging other memory out, SIZE_MAX if unknown (only known on Windows)
 size_t llama_ram_available();
