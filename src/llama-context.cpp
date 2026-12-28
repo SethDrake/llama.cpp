@@ -2365,13 +2365,58 @@ void llama_context::lm_stage(int32_t il_start, int32_t il_end) {
     }
 }
 
-// pages the host experts of the layers [il_start, il_end) into memory
-static void llama_lm_page_in(const llama_model & model, int32_t il_start, int32_t il_end) {
-    for (int32_t il = il_start; il < il_end; ++il) {
-        for (const ggml_tensor * w : llama_lm_host_experts(model, il)) {
-            llama_page_in(w->data, ggml_nbytes(w));
+// LLAMA_LM_PAGE_OUT: 0 keeps the used experts in the working set, 1 (default) drops them if the memory is short,
+// 2 always drops them (for tests)
+static int llama_lm_page_out_mode() {
+    static const int mode = [] {
+        const char * env = getenv("LLAMA_LM_PAGE_OUT");
+        return env ? atoi(env) : 1;
+    }();
+    return mode;
+}
+
+// pages a host expert tensor into memory and adds it to `paged` if it came from the disk
+static void llama_lm_page_in(const ggml_tensor * w, std::vector<const ggml_tensor *> & paged) {
+    // pages in memory are touched faster than this, a disk is slower
+    static constexpr int64_t cached_bytes_per_us = 4096;
+
+    const int64_t t_start_us = ggml_time_us();
+    llama_page_in(w->data, ggml_nbytes(w));
+    if ((int64_t) ggml_nbytes(w) < cached_bytes_per_us*(ggml_time_us() - t_start_us) || llama_lm_page_out_mode() == 2) {
+        paged.push_back(w);
+    }
+}
+
+// makes room for the page-in of the layers [il_start, il_end): if the memory is short, the experts of the staged ranges
+// that were read from the disk leave the working set
+// every pass reads the experts in the same order, so when they do not fit in RAM, dropping the oldest pages (what the system does)
+// drops the ones the next pass needs first, and each pass reads the whole model again; dropping the last used ones keeps
+// the first ranges in memory, and only the rest is read again
+static size_t llama_lm_page_out(const llama_model & model, int32_t il_start, int32_t il_end, std::vector<const ggml_tensor *> & paged) {
+    static constexpr size_t reserve = 1024ull*1024*1024;
+
+    const int mode = llama_lm_page_out_mode();
+
+    size_t res = 0;
+
+    if (mode != 0 && !model.use_mlock()) {
+        size_t need = reserve;
+        for (int32_t il = il_start; il < il_end; ++il) {
+            for (const ggml_tensor * w : llama_lm_host_experts(model, il)) {
+                need += ggml_nbytes(w);
+            }
+        }
+        for (const ggml_tensor * w : paged) {
+            if (mode != 2 && llama_ram_available() >= need) {
+                break;
+            }
+            res += llama_page_out(w->data, ggml_nbytes(w));
         }
     }
+
+    paged.clear();
+
+    return res;
 }
 
 void llama_context::lm_set_carry(int64_t token_offset, int64_t n_tokens) {
@@ -2423,6 +2468,7 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
     int64_t t_wait_us  = 0;
     int64_t t_ahead_us = 0; // written by the prefetch thread, declared before it so that it outlives the join
     int32_t n_ahead    = 0; // expert tensors uploaded ahead
+    size_t  n_paged_out = 0; // bytes, written by the prefetch thread too
 
     // while a range computes, a thread pages in the host experts of the next one, so that its staging copy
     // does not read the disk (the model may not fit in RAM, and the pages of a range are evicted by the next pass)
@@ -2438,15 +2484,23 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
         if (il_start < n_layer) {
             const int32_t il_end = std::min(il_start + n_range, n_layer);
             n_ahead += (int32_t) lm.ahead.size();
-            prefetch = std::thread([this, il_start, il_end, ahead = lm.ahead, &t_ahead_us]() {
+            prefetch = std::thread([this, il_start, il_end, ahead = lm.ahead, &t_ahead_us, &n_paged_out]() {
+                // the range before il_start is staged, its host experts are not read again in this pass
+                n_paged_out += llama_lm_page_out(model, il_start, il_end, lm.paged);
+
                 const int64_t t_ahead_start_us = ggml_time_us();
                 for (const auto & [t, w] : ahead) {
-                    llama_page_in(w->data, ggml_nbytes(w));
+                    llama_lm_page_in(w, lm.paged);
                     ggml_backend_tensor_set(t, w->data, 0, ggml_nbytes(w));
                 }
                 t_ahead_us += ggml_time_us() - t_ahead_start_us;
 
-                llama_lm_page_in(model, il_start, il_end);
+                // the tensors uploaded above are in memory already
+                for (int32_t il = il_start; il < il_end; ++il) {
+                    for (const ggml_tensor * w : llama_lm_host_experts(model, il)) {
+                        llama_lm_page_in(w, lm.paged);
+                    }
+                }
             });
         }
     };
@@ -2598,9 +2652,11 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
     lm.il_end   = n_layer;
 
     LLAMA_LOG_INFO("%s: %u tokens, %d of %d ranges before the last: %.1f ms, of which expert staging %.1f ms, "
-            "waiting for the page-in %.1f ms; %d expert tensors uploaded during compute in %.1f ms, %d ranges staged again\n", __func__,
+            "waiting for the page-in %.1f ms; %d expert tensors uploaded during compute in %.1f ms, %d ranges staged again, "
+            "%.1f MiB of used experts paged out\n", __func__,
             n_tokens_all, il_last/n_range, (n_layer + n_range - 1)/n_range,
-            (ggml_time_us() - t_start_us)/1000.0, t_stage_us/1000.0, t_wait_us/1000.0, n_ahead, t_ahead_us/1000.0, lm.n_replaced);
+            (ggml_time_us() - t_start_us)/1000.0, t_stage_us/1000.0, t_wait_us/1000.0, n_ahead, t_ahead_us/1000.0, lm.n_replaced,
+            n_paged_out/1024.0/1024.0);
 
     return 0;
 }

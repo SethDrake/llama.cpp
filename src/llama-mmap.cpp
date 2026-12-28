@@ -4,6 +4,7 @@
 
 #include "ggml.h"
 
+#include <atomic>
 #include <cstring>
 #include <cstdlib>
 #include <stdexcept>
@@ -1201,10 +1202,7 @@ void llama_prefetch(llama_memory_ranges mr) {
 #endif
 }
 
-void llama_page_in(const void * addr, size_t size) {
-    if (addr == nullptr || size == 0) {
-        return;
-    }
+static void llama_page_in_range(const void * addr, size_t size) {
 #if defined(_WIN32) && _WIN32_WINNT >= 0x602
     // large concurrent reads instead of one fault per page cluster
     static const auto pPrefetchVirtualMemory = (BOOL (WINAPI *) (HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG))
@@ -1229,6 +1227,88 @@ void llama_page_in(const void * addr, size_t size) {
         sum ^= p[i];
     }
     sum ^= p[size - 1];
-    static volatile char sink;
-    sink = sum;
+    volatile char sink = sum;
+    (void) sink;
+}
+
+void llama_page_in(const void * addr, size_t size) {
+    if (addr == nullptr || size == 0) {
+        return;
+    }
+    // if the memory is short, one thread waits for the page-in of a large range at a fraction of the disk speed
+    // LLAMA_PAGE_IN_THREADS overrides the thread count, 1 pages the whole range in at once
+    static const size_t max_threads = [] {
+        const char * env = getenv("LLAMA_PAGE_IN_THREADS");
+        return (size_t) std::max(1, env ? atoi(env) : 4);
+    }();
+    static constexpr size_t chunk = 16ull*1024*1024;
+
+    const size_t n_chunks  = (size + chunk - 1)/chunk;
+    const size_t n_threads = std::min(max_threads, n_chunks);
+    if (n_threads <= 1) {
+        llama_page_in_range(addr, size);
+        return;
+    }
+
+    std::atomic<size_t> next { 0 };
+    auto work = [&] {
+        for (size_t i = next++; i < n_chunks; i = next++) {
+            llama_page_in_range((const char *) addr + i*chunk, std::min(chunk, size - i*chunk));
+        }
+    };
+    std::vector<std::thread> threads;
+    for (size_t i = 1; i < n_threads; ++i) {
+        threads.emplace_back(work);
+    }
+    work();
+    for (auto & t : threads) {
+        t.join();
+    }
+}
+
+size_t llama_page_out(const void * addr, size_t size) {
+#if defined(_WIN32)
+    if (addr == nullptr || size == 0) {
+        return 0;
+    }
+
+    // the partial pages at the ends belong to the neighbors too
+    const uintptr_t page = 4096;
+    const uintptr_t beg  = ((uintptr_t) addr + page - 1) & ~(page - 1);
+    const uintptr_t end  = ((uintptr_t) addr + size)     & ~(page - 1);
+
+    size_t res = 0;
+    for (uintptr_t cur = beg; cur < end; ) {
+        MEMORY_BASIC_INFORMATION info;
+        if (VirtualQuery((const void *) cur, &info, sizeof(info)) == 0) {
+            break;
+        }
+        const uintptr_t next = std::min<uintptr_t>(end, (uintptr_t) info.BaseAddress + info.RegionSize);
+
+        // a private page would go to the page file, a file page is just dropped
+        if (info.State == MEM_COMMIT && info.Type == MEM_MAPPED) {
+            // unlocking a page that is not locked fails with ERROR_NOT_LOCKED and removes the page from the working set
+            if (!VirtualUnlock((void *) cur, next - cur) && GetLastError() == ERROR_NOT_LOCKED) {
+                res += next - cur;
+            }
+        }
+        cur = next;
+    }
+    return res;
+#else
+    GGML_UNUSED(addr);
+    GGML_UNUSED(size);
+    return 0;
+#endif
+}
+
+size_t llama_ram_available() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        return (size_t) status.ullAvailPhys;
+    }
+#endif
+    return SIZE_MAX;
 }

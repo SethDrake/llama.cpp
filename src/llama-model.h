@@ -1087,6 +1087,11 @@ struct llama_model {
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
+    // the host tensors are locked in memory
+    bool use_mlock() const {
+        return params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
+    }
+
 protected:
     llama_model_params params;
 

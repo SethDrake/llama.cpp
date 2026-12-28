@@ -73,6 +73,14 @@ private:
 // reads the pages of [addr, addr + size) into memory (a file mapping is paged in from the disk), blocking until they are resident
 void llama_page_in(const void * addr, size_t size);
 
+// takes the whole pages of a file mapping in [addr, addr + size) out of the working set of the process (Windows only):
+// they stay cached until the memory is needed, and are then reused before the pages the process still holds
+// other memory and the pages locked in RAM are left alone; returns the bytes taken out
+size_t llama_page_out(const void * addr, size_t size);
+
+// the physical memory available without paging other memory out, SIZE_MAX if unknown (only known on Windows)
+size_t llama_ram_available();
+
 struct llama_mlock {
     llama_mlock();
     ~llama_mlock();

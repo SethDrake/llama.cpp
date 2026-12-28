@@ -443,6 +443,10 @@ private:
         ggml_context_ptr    stage_ctx_next; // the staged tensors of the next range, swapped with stage_ctx
         std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> ahead; // staged copy <- host experts, uploaded during the current range
 
+        // host experts the page-in read from the disk, candidates for llama_lm_page_out() once their range is staged
+        // only the prefetch thread uses it while it runs
+        std::vector<const ggml_tensor *> paged;
+
         // the input data the first range computes for the later ones, filled while the graph inputs are set
         mutable llm_graph_lm_inputs inputs;
 

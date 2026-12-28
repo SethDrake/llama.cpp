@@ -16,6 +16,12 @@
 #include <vector>
 
 #if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
 #include <malloc.h>
 #endif
 
@@ -218,6 +224,67 @@ static void check_mmap(testing & t, const std::filesystem::path & path) {
     }
 }
 
+#if defined(_WIN32)
+// the pages of [addr, addr + size) in the working set of the process
+static size_t resident_pages(const uint8_t * addr, size_t size) {
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages(size/4096);
+    for (size_t i = 0; i < pages.size(); ++i) {
+        pages[i].VirtualAddress = const_cast<uint8_t *>(addr) + i*4096;
+    }
+    if (!K32QueryWorkingSetEx(GetCurrentProcess(), pages.data(), (DWORD) (pages.size()*sizeof(pages[0])))) {
+        throw std::runtime_error("QueryWorkingSetEx failed");
+    }
+    return std::count_if(pages.begin(), pages.end(), [](const auto & p) { return p.VirtualAttributes.Valid != 0; });
+}
+#endif
+
+static void check_page_out(testing & t, const std::filesystem::path & path) {
+#if defined(_WIN32)
+    llama_file file(path.string().c_str(), "rb");
+    llama_mmap mapping(&file, 0, false);
+    const auto * data = static_cast<const uint8_t *>(mapping.addr());
+
+    const size_t page  = 4096;
+    const size_t total = test_file_size/page*page;
+
+    llama_page_in(data, test_file_size);
+    t.assert_equal("paged in", total/page, resident_pages(data, total));
+
+    // the range starts and ends inside a page: these two pages stay
+    const size_t first = 100*page;
+    const size_t n     = 8000;
+    const auto   t0    = std::chrono::steady_clock::now();
+    const size_t out   = llama_page_out(data + first - 1, n*page + 2);
+    const auto   t1    = std::chrono::steady_clock::now();
+    printf("paged out %zu MiB in %.2f ms\n", out/1024/1024, std::chrono::duration<double, std::milli>(t1 - t0).count());
+    t.assert_equal("bytes paged out", n*page, out);
+    t.assert_equal("not resident", size_t(0), resident_pages(data + first, n*page));
+    t.assert_equal("pages before", size_t(100), resident_pages(data, first));
+    t.assert_equal("pages after", total/page - 100 - n, resident_pages(data + first + n*page, total - first - n*page));
+    t.assert_true("contents after the page-out", matches(data, 0, test_file_size));
+
+    // an unaligned range of several chunks, paged in by several threads
+    const size_t n_tail = total/page - 100;
+    t.assert_equal("tail paged out", n_tail*page, llama_page_out(data + first, n_tail*page));
+    t.assert_equal("tail not resident", size_t(0), resident_pages(data + first, n_tail*page));
+    llama_page_in(data + first + 1, (n_tail - 1)*page);
+    t.assert_equal("tail paged in", n_tail, resident_pages(data + first, n_tail*page));
+    t.assert_true("contents after the page-in", matches(data, 0, test_file_size));
+
+    t.assert_equal("less than a page", size_t(0), llama_page_out(data + 1, page));
+
+    // private memory would go to the page file
+    std::vector<uint8_t> heap(1024*1024, 1);
+    t.assert_equal("private memory is left alone", size_t(0), llama_page_out(heap.data(), heap.size()));
+
+    const size_t avail = llama_ram_available();
+    t.assert_true("available memory", avail > 0 && avail != SIZE_MAX);
+#else
+    (void) path;
+    t.skip("Windows only");
+#endif
+}
+
 int main() {
     testing t;
     temporary_file test_file;
@@ -228,5 +295,6 @@ int main() {
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
+    t.test("llama_page_out", [&] (testing & t) { check_page_out(t, test_file.path); });
     return t.summary();
 }
