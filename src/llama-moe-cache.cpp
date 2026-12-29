@@ -668,6 +668,7 @@ struct llama_moe_cache::impl {
     size_t  vmm_gran = 0;
     bool  (*vmm_map)  (ggml_backend_buffer_t, size_t, size_t) = nullptr;
     void  (*vmm_unmap)(ggml_backend_buffer_t, size_t, size_t) = nullptr;
+    size_t (*vmm_mapped)(ggml_backend_buffer_t) = nullptr;
     size_t  margin   = (size_t) 512 << 20; // free device memory kept by the cache, LLAMA_MOE_CACHE_MARGIN_MIB
     static constexpr size_t  hysteresis = (size_t) 256 << 20; // the cache grows once the free memory exceeds margin + hysteresis
     static constexpr size_t  floor_size = (size_t) 256 << 20; // the cache keeps at least the slots of this size
@@ -682,7 +683,7 @@ struct llama_moe_cache::impl {
     int32_t lent_dev  = -1;
     size_t  lent_L    = 0;     // the usable size of the lent buffer
     size_t  lent_keep = 0;     // the part of it that the borrower uses, see lent_use()
-    bool    remapped  = false; // the banks after lent_L are unmapped, see drop_tail()
+    size_t  drop_off  = SIZE_MAX; // the banks from this offset of the lent buffer on are unmapped, see drop_tail()
     // the routing of the prefill that borrowed the memory, [layer][token*n_used + k], counted by reset()
     std::vector<std::vector<int32_t>> prefill_ids;
     int32_t prefill_n_used = 0;
@@ -1137,7 +1138,8 @@ struct llama_moe_cache::impl {
             auto fn_gran = (size_t (*)(ggml_backend_buffer_type_t))       ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_granularity");
             vmm_map      = (bool (*)(ggml_backend_buffer_t, size_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_map");
             vmm_unmap    = (void (*)(ggml_backend_buffer_t, size_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_unmap");
-            if (!fn_gran || !vmm_map || !vmm_unmap || ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_alloc") == nullptr) {
+            vmm_mapped   = (size_t (*)(ggml_backend_buffer_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_mapped");
+            if (!fn_gran || !vmm_map || !vmm_unmap || !vmm_mapped || ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_alloc") == nullptr) {
                 return false;
             }
             const size_t gran = fn_gran(d.buft);
@@ -1230,6 +1232,7 @@ struct llama_moe_cache::impl {
     // partial and sync_mapping() must be called again with smaller capacities
     // the memory in use by a borrower stays mapped
     bool sync_mapping(int32_t id) {
+        GGML_ASSERT(!lent || id != lent_dev || drop_off == SIZE_MAX); // it would map the dropped banks again
         device & d = devices[id];
         const size_t keep = lent && id == lent_dev ? GGML_PAD(lent_keep, vmm_gran) : 0;
         ggml_backend_buffer_t buf = d.buf.get();
@@ -1447,13 +1450,10 @@ struct llama_moe_cache::impl {
     }
 
     // shrinks the cache on device dev by at least bytes, returns the bytes unmapped
-    // a lent cache drops the experts of the slots that the borrower does not use
+    // a lent cache evicts nothing: it unmaps the banks that the borrower does not use, see drop_tail()
     size_t reclaim(ggml_backend_dev_t dev, size_t bytes) {
-        if (!elastic || (lent && remapped)) {
+        if (!elastic) {
             return 0;
-        }
-        if (lent && ggml_backend_get_device(devices[lent_dev].backend) == dev) {
-            lent_L = std::min(lent_L, GGML_PAD(lent_keep, vmm_gran));
         }
         size_t res = 0;
         for (size_t id = 0; id < devices.size(); ++id) {
@@ -1461,13 +1461,21 @@ struct llama_moe_cache::impl {
             if (!d.buf || ggml_backend_get_device(d.backend) != dev) {
                 continue;
             }
-            if (lent) {
-                sync_mapping((int32_t) id); // gives back the holes mapped for the lend after the part in use
-                if (d.buf_size <= lent_L) {
-                    continue; // the borrower uses all of it
-                }
-            }
             const size_t before = d.buf_size;
+            if (lent && (int32_t) id == lent_dev) {
+                lent_L = std::min(lent_L, GGML_PAD(lent_keep, vmm_gran));
+                if (drop_off == SIZE_MAX) {
+                    sync_mapping((int32_t) id); // gives back the holes mapped for the lend after the part in use
+                }
+                const size_t got = before - std::min(before, d.buf_size);
+                if (res + got < bytes) {
+                    drop_tail(d, bytes - res - got);
+                }
+                res += before - std::min(before, d.buf_size);
+                governors[id].reclaimed();
+                t_tick = ggml_time_us();
+                continue;
+            }
             // the granules at the ends of the holes stay mapped: ask for one more granule per bank
             int64_t extra = 0;
             for (const group & g : groups) {
@@ -1481,16 +1489,7 @@ struct llama_moe_cache::impl {
             for (int pass = 0; pass < 8 && res + got < bytes && target > 0; ++pass) {
                 target -= (int64_t) (bytes - res - got);
                 resize_device((int32_t) id, target, true);
-                const size_t prev = got;
                 got = before - std::min(before, d.buf_size);
-                if (lent && got == prev) {
-                    break; // the slots left are in the part in use, evicting them frees nothing
-                }
-            }
-            if (lent && res + got < bytes && d.buf_size > lent_L) {
-                // the cache is at its floor, but nothing reads the banks after the part in use until reset()
-                drop_tail(d, d.buf_size - lent_L);
-                got = before - lent_L;
             }
             res += got;
             governors[id].reclaimed();
@@ -1872,15 +1871,14 @@ struct llama_moe_cache::impl {
             if (d.buf && d.buft == buft && !lent && size <= ggml_backend_buffer_get_size(d.buf.get())) {
                 const int32_t id = (int32_t) (&d - devices.data());
                 size_t L    = ggml_backend_buffer_get_size(d.buf.get());
-                size_t hole = 0;
-                bool   drop = false; // give up the banks after the lent part
+                size_t lack = 0; // the bytes of the banks after the lent part to give up
                 if (elastic) {
-                    // the lent part must be mapped: the holes in it are mapped too. If the memory is short, the banks after
+                    // the lent part must be mapped: the holes in it are mapped too. If the memory is short, banks after
                     // it are unmapped first, even below the floor of the cache: nothing reads them until reset()
                     // on Windows the memory must be checked: a mapping above the free memory succeeds, and the driver
                     // then pages the device memory
                     const size_t need = GGML_PAD(size, vmm_gran);
-                    hole = unmapped_before(id, need);
+                    const size_t hole = unmapped_before(id, need);
                     if (keep_free > 0) {
                         const size_t tail = d.buf_size - std::min(d.buf_size, need - hole);
                         size_t free;
@@ -1890,26 +1888,18 @@ struct llama_moe_cache::impl {
                             if (!must && free + tail < hole + keep_free) {
                                 return nullptr;
                             }
-                            drop = tail > 0;
+                            lack = std::min(tail, hole + keep_free - free);
                         }
                     }
                     L = mapped_prefix(id);
-                    if (drop) {
+                    if (lack > 0 || size > L) {
                         L = need;
-                    } else if (size > L) {
-                        L = need;
-                        if (!vmm_map(d.buf.get(), 0, L)) {
-                            if (L > d.buf_size) {
-                                return nullptr;
-                            }
-                            drop = true;
-                        }
                     }
                 }
                 lent_dev  = id;
                 lent_L    = L;
                 lent_keep = L;
-                remapped  = false;
+                drop_off  = SIZE_MAX;
                 // the slot maps are emptied now: no graph built while lent reads the banks
                 if (pending) {
                     // the logs are dropped with the cached experts, but the lookups must be done with the banks
@@ -1934,12 +1924,16 @@ struct llama_moe_cache::impl {
                 }
                 empty_slot_maps();
                 lent = true;
-                if (drop) {
-                    drop_tail(d, d.buf_size - (L - hole));
+                if (elastic) {
+                    drop_tail(d, lack);
                     if (!vmm_map(d.buf.get(), 0, L)) {
-                        reset(0);
-                        return nullptr;
+                        drop_tail(d, SIZE_MAX);
+                        if (!vmm_map(d.buf.get(), 0, L)) {
+                            reset(0);
+                            return nullptr;
+                        }
                     }
+                    d.buf_size = vmm_mapped(d.buf.get());
                 }
                 return d.buf.get();
             }
@@ -1947,13 +1941,27 @@ struct llama_moe_cache::impl {
         return nullptr;
     }
 
-    // unmaps the banks after the lent part, `tail` mapped bytes: reset() maps them again and uploads all cached experts
-    void drop_tail(device & d, size_t tail) {
-        vmm_unmap(d.buf.get(), lent_L, ggml_backend_buffer_get_size(d.buf.get()) - lent_L);
-        d.buf_size = lent_L;
-        remapped   = true;
-        LLAMA_LOG_INFO("%s: the elastic MoE cache gave back the %.2f MiB after the %.2f MiB lent, until the end of the batch\n", __func__,
-                tail/1024.0/1024.0, lent_L/1024.0/1024.0);
+    // unmaps `bytes` of the banks of the lent buffer from its end down, but not the lent part: reset() maps them again and
+    // uploads their experts. Evicting the experts instead would slow the generation after the prefill
+    void drop_tail(device & d, size_t bytes) {
+        const int32_t id  = (int32_t) (&d - devices.data());
+        const size_t size = ggml_backend_buffer_get_size(d.buf.get());
+        const size_t end  = std::min(drop_off, size);
+        const size_t kept = unmapped_before(id, end);
+        const size_t off  = llama_moe_elastic_tail(GGML_PAD(lent_L, vmm_gran), end, vmm_gran, bytes,
+                [&](size_t x) { return (end - x) - (kept - unmapped_before(id, x)); });
+        if (off >= end) {
+            return;
+        }
+        const size_t before = vmm_mapped(d.buf.get());
+        vmm_unmap(d.buf.get(), off, end - off);
+        d.buf_size = vmm_mapped(d.buf.get());
+        if (d.buf_size == before) {
+            return; // only holes
+        }
+        drop_off = off;
+        LLAMA_LOG_INFO("%s: the elastic MoE cache gave back the %.2f MiB from %.2f MiB on (%.2f MiB lent), until the end of the batch\n", __func__,
+                (before - d.buf_size)/1024.0/1024.0, off/1024.0/1024.0, lent_L/1024.0/1024.0);
     }
 
     // keeps the routing of a layer-major prefill while the memory is lent
@@ -1994,7 +2002,7 @@ struct llama_moe_cache::impl {
     }
 
     // restores the cache as it was lent: the slots within the first `written` bytes of the lent buffers are cleared and their
-    // experts uploaded again, the rest of the memory was not touched
+    // experts uploaded again, and so are the experts of the banks unmapped by drop_tail(); the rest of the memory was not touched
     void reset(size_t written) {
         if (!lent) {
             return;
@@ -2013,10 +2021,26 @@ struct llama_moe_cache::impl {
         saved_maps.clear();
         count_prefill_ids();
 
-        // the banks after the lent part were unmapped: map them and upload all cached experts, not only the overwritten ones
-        const bool all = remapped;
-        remapped = false;
-        if (all) {
+        const size_t dropped = drop_off; // the experts from this offset on are uploaded too
+        drop_off = SIZE_MAX;
+        written  = std::min(written, lent_L);
+
+        // clear the banks in the written part while all of it is mapped: the slots not in use may be unmapped below
+        for (const group & g : groups) {
+            const device & d = devices[g.id];
+            if (!d.buf || g.n_slots == 0 || g.id != lent_dev) {
+                continue;
+            }
+            const char * end = (const char *) ggml_backend_buffer_get_base(d.buf.get()) + written;
+            for (ggml_tensor * bank : g.banks) {
+                const char * b0 = (const char *) bank->data;
+                if (b0 < end) {
+                    ggml_backend_tensor_memset(bank, 0, 0, std::min<size_t>(ggml_nbytes(bank), end - b0));
+                }
+            }
+        }
+
+        if (dropped != SIZE_MAX) {
             // the KV cache or other processes may have taken the memory meanwhile
             const device & d = devices[lent_dev];
             const size_t size = ggml_backend_buffer_get_size(d.buf.get());
@@ -2027,8 +2051,7 @@ struct llama_moe_cache::impl {
             if (free + d.buf_size < need) {
                 resize_device(lent_dev, std::max<int64_t>(0, slot_bytes_in_use(lent_dev) - (int64_t) (need - free - d.buf_size)), true);
             }
-            fit_mapping(lent_dev);
-            ggml_backend_buffer_clear(devices[lent_dev].buf.get(), 0); // clears the mapped parts
+            fit_mapping(lent_dev); // the memory mapped again is zero
         }
 
         // LLAMA_MOE_RESTORE_PAGE_IN=0 leaves the experts that are not in memory to the page faults of the uploads
@@ -2046,18 +2069,23 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const char * lo = (const char *) ggml_backend_buffer_get_base(d.buf.get());
-            const char * hi = lo + (all ? ggml_backend_buffer_get_size(d.buf.get()) : std::min(written, lent_L));
+            const char * hi  = lo + written;
+            const char * end = lo + ggml_backend_buffer_get_size(d.buf.get());
             for (size_t ip = 0; ip < g.banks.size(); ++ip) {
                 // the padding after the bank may hold the data of the borrower: the last row would read it
                 if (ggml_backend_buffer_init_tensor(d.buf.get(), g.banks[ip]) != GGML_STATUS_SUCCESS) {
                     GGML_ABORT("%s: failed to clear the padding of an expert bank", __func__);
                 }
-                n_restored += restore_bank(g, d.backend, g.banks[ip], lo, hi, g.ref[ip]->nb[2], 0.0f, !all, page_in, bytes,
-                        [&](const layer & l, int64_t e) { return (ip < l.pinned.size() ? l.pinned[ip] : (const uint8_t *) l.experts[ip]->data) + e*l.experts[ip]->nb[2]; });
+                auto src = [&](const layer & l, int64_t e) { return (ip < l.pinned.size() ? l.pinned[ip] : (const uint8_t *) l.experts[ip]->data) + e*l.experts[ip]->nb[2]; };
+                n_restored += restore_bank(g, d.backend, g.banks[ip], lo, hi, g.ref[ip]->nb[2], 0.0f, false, page_in, bytes, src);
+                if (dropped != SIZE_MAX) {
+                    n_restored += restore_bank(g, d.backend, g.banks[ip], lo + dropped, end, g.ref[ip]->nb[2], 0.0f, false, page_in, bytes, src);
+                }
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                     if (ggml_tensor * bank = g.scale_banks[ip][k]) {
                         const int64_t rows = g.scale_rows[ip][k];
-                        restore_bank(g, d.backend, bank, lo, hi, rows*sizeof(float), k == LLAMA_MOE_CACHE_SCALE_INPUT ? 1.0f : 0.0f, true, false, bytes,
+                        // in the head of the buffer: restored whole if drop_tail() reached it
+                        restore_bank(g, d.backend, bank, lo, dropped < d.fixed_size ? end : hi, rows*sizeof(float), k == LLAMA_MOE_CACHE_SCALE_INPUT ? 1.0f : 0.0f, true, false, bytes,
                                 [&](const layer & l, int64_t e) { return (const uint8_t *) (l.scales[ip][k].data() + e*rows); });
                     }
                 }
@@ -2088,7 +2116,7 @@ struct llama_moe_cache::impl {
             upload_maps();
         }
         maps_dirty = false;
-        if (written > 0 || all) {
+        if (written > 0 || dropped != SIZE_MAX) {
             LLAMA_LOG_DEBUG("%s: MoE cache restored: %zu experts (%.2f MiB) uploaded again in %.1f ms, of which page-in %.1f ms\n", __func__,
                     n_restored, bytes/1024.0/1024.0, (ggml_time_us() - t0)/1000.0, t_page_in_us/1000.0);
         }

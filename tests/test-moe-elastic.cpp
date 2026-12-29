@@ -158,10 +158,36 @@ static void test_pressure(testing & t) {
     t.assert_equal("and stays", before, cache);
 }
 
+// the memory given back while the cache is lent: granules of 2 MiB, some of them unmapped
+static void test_tail(testing & t) {
+    const size_t gran = 2*MiB;
+    const std::vector<int> map = { 1, 1, 0, 0, 1, 1, 1, 0, 1 };
+    const size_t end = map.size()*gran;
+    auto mapped = [&](size_t x) {
+        size_t res = 0;
+        for (size_t i = x/gran; i < map.size(); ++i) {
+            res += map[i]*gran;
+        }
+        return res;
+    };
+    auto tail = [&](size_t lo, size_t bytes) { return llama_moe_elastic_tail(lo*gran, end, gran, bytes, mapped)/gran; };
+    t.assert_equal("nothing asked",             size_t(9), tail(0, 0));
+    t.assert_equal("one byte takes a granule",  size_t(8), tail(0, 1));
+    t.assert_equal("a whole granule",           size_t(8), tail(0, gran));
+    t.assert_equal("holes do not count",        size_t(6), tail(0, gran + 1));
+    t.assert_equal("four granules",             size_t(4), tail(0, 4*gran));
+    t.assert_equal("across the second hole",    size_t(1), tail(0, 5*gran));
+    t.assert_equal("all of it",                 size_t(0), tail(0, 6*gran));
+    t.assert_equal("not below the lent part",   size_t(5), tail(5, 6*gran));
+    t.assert_equal("everything",                size_t(5), tail(5, SIZE_MAX));
+    t.assert_equal("the lent part is all",      size_t(9), tail(9, gran));
+}
+
 int main() {
     testing t;
     t.test("split",    test_split);
     t.test("governor", test_governor);
     t.test("pressure", test_pressure);
+    t.test("tail",     test_tail);
     return t.summary();
 }
