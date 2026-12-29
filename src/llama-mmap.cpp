@@ -1280,9 +1280,10 @@ static void llama_page_in_range(const void * addr, size_t size) {
 }
 
 void llama_page_in(const void * addr, size_t size) {
-    if (addr == nullptr || size == 0) {
-        return;
-    }
+    llama_page_in({ { addr, size } });
+}
+
+void llama_page_in(const std::vector<std::pair<const void *, size_t>> & ranges) {
     // if the memory is short, one thread waits for the page-in of a large range at a fraction of the disk speed
     // LLAMA_PAGE_IN_THREADS overrides the thread count, 1 pages the whole range in at once
     static const size_t max_threads = [] {
@@ -1291,17 +1292,29 @@ void llama_page_in(const void * addr, size_t size) {
     }();
     static constexpr size_t chunk = 16ull*1024*1024;
 
-    const size_t n_chunks  = (size + chunk - 1)/chunk;
-    const size_t n_threads = std::min(max_threads, n_chunks);
+    std::vector<std::pair<const void *, size_t>> chunks;
+    for (const auto & [addr, size] : ranges) {
+        if (addr == nullptr) {
+            continue;
+        }
+        const size_t step = max_threads > 1 ? chunk : size;
+        for (size_t off = 0; off < size; off += step) {
+            chunks.emplace_back((const char *) addr + off, std::min(step, size - off));
+        }
+    }
+
+    const size_t n_threads = std::min(max_threads, chunks.size());
     if (n_threads <= 1) {
-        llama_page_in_range(addr, size);
+        for (const auto & [addr, size] : chunks) {
+            llama_page_in_range(addr, size);
+        }
         return;
     }
 
     std::atomic<size_t> next { 0 };
     auto work = [&] {
-        for (size_t i = next++; i < n_chunks; i = next++) {
-            llama_page_in_range((const char *) addr + i*chunk, std::min(chunk, size - i*chunk));
+        for (size_t i = next++; i < chunks.size(); i = next++) {
+            llama_page_in_range(chunks[i].first, chunks[i].second);
         }
     };
     std::vector<std::thread> threads;

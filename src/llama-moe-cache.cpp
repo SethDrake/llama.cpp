@@ -3,6 +3,7 @@
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
+#include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-elastic.h"
 
@@ -2030,8 +2031,15 @@ struct llama_moe_cache::impl {
             ggml_backend_buffer_clear(devices[lent_dev].buf.get(), 0); // clears the mapped parts
         }
 
+        // LLAMA_MOE_RESTORE_PAGE_IN=0 leaves the experts that are not in memory to the page faults of the uploads
+        static const bool page_in = [] {
+            const char * env = getenv("LLAMA_MOE_RESTORE_PAGE_IN");
+            return !env || atoi(env) != 0;
+        }();
+
         size_t n_restored = 0;
         size_t bytes      = 0;
+        t_page_in_us = 0;
         for (const group & g : groups) {
             const device & d = devices[g.id];
             if (!d.buf || g.n_slots == 0 || g.id != lent_dev) {
@@ -2044,12 +2052,12 @@ struct llama_moe_cache::impl {
                 if (ggml_backend_buffer_init_tensor(d.buf.get(), g.banks[ip]) != GGML_STATUS_SUCCESS) {
                     GGML_ABORT("%s: failed to clear the padding of an expert bank", __func__);
                 }
-                n_restored += restore_bank(g, d.backend, g.banks[ip], lo, hi, g.ref[ip]->nb[2], 0.0f, !all, bytes,
+                n_restored += restore_bank(g, d.backend, g.banks[ip], lo, hi, g.ref[ip]->nb[2], 0.0f, !all, page_in, bytes,
                         [&](const layer & l, int64_t e) { return (ip < l.pinned.size() ? l.pinned[ip] : (const uint8_t *) l.experts[ip]->data) + e*l.experts[ip]->nb[2]; });
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                     if (ggml_tensor * bank = g.scale_banks[ip][k]) {
                         const int64_t rows = g.scale_rows[ip][k];
-                        restore_bank(g, d.backend, bank, lo, hi, rows*sizeof(float), k == LLAMA_MOE_CACHE_SCALE_INPUT ? 1.0f : 0.0f, true, bytes,
+                        restore_bank(g, d.backend, bank, lo, hi, rows*sizeof(float), k == LLAMA_MOE_CACHE_SCALE_INPUT ? 1.0f : 0.0f, true, false, bytes,
                                 [&](const layer & l, int64_t e) { return (const uint8_t *) (l.scales[ip][k].data() + e*rows); });
                     }
                 }
@@ -2081,17 +2089,21 @@ struct llama_moe_cache::impl {
         }
         maps_dirty = false;
         if (written > 0 || all) {
-            LLAMA_LOG_DEBUG("%s: MoE cache restored: %zu experts (%.2f MiB) uploaded again in %.1f ms\n", __func__,
-                    n_restored, bytes/1024.0/1024.0, (ggml_time_us() - t0)/1000.0);
+            LLAMA_LOG_DEBUG("%s: MoE cache restored: %zu experts (%.2f MiB) uploaded again in %.1f ms, of which page-in %.1f ms\n", __func__,
+                    n_restored, bytes/1024.0/1024.0, (ggml_time_us() - t0)/1000.0, t_page_in_us/1000.0);
         }
     }
+
+    int64_t t_page_in_us = 0; // of the last restore
 
     // clears the part of a bank within [lo, hi) to fill (if clear: the slots not in use may be unmapped)
     // and uploads the cached experts of the slots it overlaps,
     // src(layer, expert) is the host data of a slot; returns the number of slots uploaded
+    // page_in: the host data may be a file mapping that is not in memory, page it in with several threads before the upload,
+    // in batches small enough to stay in memory until then
     template <typename F>
     size_t restore_bank(const group & g, ggml_backend_t backend, ggml_tensor * bank, const char * lo, const char * hi,
-            size_t slot_size, float fill, bool clear, size_t & bytes, F && src) {
+            size_t slot_size, float fill, bool clear, bool page_in, size_t & bytes, F && src) {
         const char * b0 = (const char *) bank->data;
         const char * i0 = std::max(b0, lo);
         const char * i1 = std::min(b0 + ggml_nbytes(bank), hi);
@@ -2111,16 +2123,33 @@ struct llama_moe_cache::impl {
         }
         const int64_t s0 = off/slot_size;
         const int64_t s1 = std::min<int64_t>(g.n_slots, (off + len + slot_size - 1)/slot_size);
+        const int64_t step = page_in ? std::max<int64_t>(1, 256ll*1024*1024/slot_size) : std::max<int64_t>(1, s1 - s0);
+        std::vector<std::pair<const void *, size_t>> ranges;
         size_t n = 0;
-        for (int64_t s = s0; s < s1; ++s) {
-            const int32_t key = g.lru.key_of[s];
-            if (key < 0) {
-                continue;
+        for (int64_t sb = s0; sb < s1; sb += step) {
+            const int64_t se = std::min(s1, sb + step);
+            if (page_in) {
+                ranges.clear();
+                for (int64_t s = sb; s < se; ++s) {
+                    const int32_t key = g.lru.key_of[s];
+                    if (key >= 0 && layers[g.lru.key_layer(key)].pinned.empty()) {
+                        ranges.emplace_back(src(layers[g.lru.key_layer(key)], g.lru.key_expert(key)), slot_size);
+                    }
+                }
+                const int64_t t0 = ggml_time_us();
+                llama_page_in(ranges);
+                t_page_in_us += ggml_time_us() - t0;
             }
-            const layer & l = layers[g.lru.key_layer(key)];
-            ggml_backend_tensor_set_async(backend, bank, src(l, g.lru.key_expert(key)), s*slot_size, slot_size);
-            bytes += slot_size;
-            n++;
+            for (int64_t s = sb; s < se; ++s) {
+                const int32_t key = g.lru.key_of[s];
+                if (key < 0) {
+                    continue;
+                }
+                const layer & l = layers[g.lru.key_layer(key)];
+                ggml_backend_tensor_set_async(backend, bank, src(l, g.lru.key_expert(key)), s*slot_size, slot_size);
+                bytes += slot_size;
+                n++;
+            }
         }
         return n;
     }

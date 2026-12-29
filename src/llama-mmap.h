@@ -81,6 +81,9 @@ private:
 // reads the pages of [addr, addr + size) into memory (a file mapping is paged in from the disk), blocking until they are resident
 void llama_page_in(const void * addr, size_t size);
 
+// the same for many ranges at once, given as (address, size)
+void llama_page_in(const std::vector<std::pair<const void *, size_t>> & ranges);
+
 // takes the whole pages of a file mapping in [addr, addr + size) out of the working set of the process (Windows only):
 // they stay cached until the memory is needed, and are then reused before the pages the process still holds
 // other memory and the pages locked in RAM are left alone; returns the bytes taken out

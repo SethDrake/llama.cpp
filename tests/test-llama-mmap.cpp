@@ -274,6 +274,22 @@ static void check_page_out(testing & t, const std::filesystem::path & path) {
     t.assert_equal("tail paged in", n_tail, resident_pages(data + first, n_tail*page));
     t.assert_true("contents after the page-in", matches(data, 0, test_file_size));
 
+    // scattered ranges, as the cached experts of a restore; an empty and a null range are skipped
+    t.assert_equal("paged out for the ranges", n_tail*page, llama_page_out(data + first, n_tail*page));
+    std::vector<std::pair<const void *, size_t>> ranges = { { nullptr, page }, { data + first, 0 } };
+    const size_t n_ranges = n_tail/64;
+    for (size_t i = 0; i < n_ranges; ++i) {
+        ranges.emplace_back(data + first + i*64*page, 16*page);
+    }
+    llama_page_in(ranges);
+    size_t n_in = 0;
+    for (size_t i = 0; i < n_ranges; ++i) {
+        n_in += resident_pages(data + first + i*64*page, 16*page);
+    }
+    t.assert_equal("ranges paged in", n_ranges*16, n_in);
+    t.assert_true("contents after the page-in of ranges", matches(data, 0, test_file_size));
+    llama_page_in(std::vector<std::pair<const void *, size_t>>());
+
     t.assert_equal("less than a page", size_t(0), llama_page_out(data + 1, page));
 
     // private memory would go to the page file
