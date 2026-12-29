@@ -2059,7 +2059,7 @@ void llama_context::lm_watch_memory(uint32_t n_tokens_all) {
     }
 }
 
-bool llama_context::lm_prepare(uint32_t n_tokens_all) {
+bool llama_context::lm_fits(uint32_t n_tokens_all) const {
     if (lm.off || cparams.n_layer_major <= 0) {
         return false;
     }
@@ -2087,9 +2087,22 @@ bool llama_context::lm_prepare(uint32_t n_tokens_all) {
         }
     }
 
+    return true;
+}
+
+bool llama_context::lm_prepare(uint32_t n_tokens_all) {
+    if (!lm_fits(n_tokens_all)) {
+        return false;
+    }
+
     if (lm.carry_buf) {
         return true;
     }
+
+    const auto & hparams = model.hparams;
+
+    const int32_t n_layer = hparams.n_layer();
+    const int32_t n_range = cparams.n_layer_major;
 
     // first use: check the model and allocate the buffers, or turn layer-major off for this context
     lm.off = true;
@@ -2700,12 +2713,26 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
     // the memory that the elastic MoE cache maps for the lend must be free too; the shrink that makes room for it
     // unmaps some more slots in the lent part, so repeat until the sum settles
     const size_t lend_size = lm.stage_buf ? 0 : 2*lm.stage_size;
-    for (size_t extra = 0, i = 0; i < 4; ++i) {
-        llama_lm_make_room(lm.stage_buft, lm_headroom(n_tokens_all) + extra);
-        const size_t prev = extra;
-        extra = moe_cache && lend_size > 0 ? moe_cache->lend_extra(lm.stage_buft, lend_size) : 0;
-        if (extra <= prev) {
-            break;
+    auto make_room = [&]() {
+        for (size_t extra = 0, i = 0; i < 4; ++i) {
+            llama_lm_make_room(lm.stage_buft, lm_headroom(n_tokens_all) + extra);
+            const size_t prev = extra;
+            extra = moe_cache && lend_size > 0 ? moe_cache->lend_extra(lm.stage_buft, lend_size) : 0;
+            if (extra <= prev) {
+                break;
+            }
+        }
+    };
+    make_room();
+
+    if (lm.kept && lm.kept_ring) {
+        // two ranges of the memory are still lent; if that is too much now, lend again, which can settle for one
+        size_t free  = 0;
+        size_t total = 0;
+        ggml_backend_dev_memory(ggml_backend_buft_get_device(lm.stage_buft), &free, &total);
+        if (free + llama_lm_slack < lm_headroom(n_tokens_all)) {
+            lm_restore_cache();
+            make_room();
         }
     }
 
@@ -2725,21 +2752,28 @@ int llama_context::lm_run_ranges(llama_memory_context_i * mctx, uint32_t n_token
             }
         }
     } else {
-        // lm_end() synchronizes and resets the cache once the last range is computed
+        // lm_end() synchronizes once the last range is computed; the cache is reset then or by lm_restore_cache()
         // if the cache memory holds two ranges, the next range uploads to the second while the current one computes
-        // (only two: lm_end() restores the cache memory the ring used); LLAMA_LM_RING=0 turns this off
+        // (only two: the reset uploads what the ring overwrote); LLAMA_LM_RING=0 turns this off
         const char * env = getenv("LLAMA_LM_RING");
         const size_t headroom  = lm_headroom(n_tokens_all);
         const size_t keep_free = headroom - std::min(headroom, llama_lm_slack);
-        if (env == nullptr || atoi(env) != 0) {
+        if (lm.kept) {
+            // the batch before left the memory lent
+            lm.stage      = lm.kept;
+            lm.ring_cache = lm.kept_ring;
+            lm.kept       = nullptr;
+            LLAMA_LOG_INFO("%s: the MoE cache memory is still lent, its restore is skipped\n", __func__);
+        } else if (env == nullptr || atoi(env) != 0) {
             lm.stage = moe_cache->lend(lm.stage_buft, 2*lm.stage_size, keep_free, false);
             if (lm.stage) {
-                lm.stage_lent = true;
                 lm.ring_cache = true;
-                ring_reset();
-                add_arena(lm.stage, std::min(moe_cache->lent_size(), 2*lm.stage_size));
                 moe_cache->lent_use(2*lm.stage_size);
             }
+        }
+        if (lm.ring_cache) {
+            ring_reset();
+            add_arena(lm.stage, std::min(moe_cache->lent_size(), 2*lm.stage_size));
         }
         if (!lm.stage) {
             lm.stage = moe_cache->lend(lm.stage_buft, lm.stage_size, keep_free);
@@ -2943,10 +2977,24 @@ void llama_context::lm_end() {
     if (lm.stage_lent) {
         // the staged experts are overwritten: the graphs that read them must be complete
         ggml_backend_sched_synchronize(sched.get());
-        // the ring may use all of the cache memory, the ring in the cache two ranges at its start, the stage one
-        moe_cache->reset(lm.ring ? SIZE_MAX : lm.ring_cache ? 2*lm.stage_size : lm.stage_size);
+        // LLAMA_LM_KEEP_LENT=0 restores the cache after every batch
+        static const bool keep = [] {
+            const char * env = getenv("LLAMA_LM_KEEP_LENT");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (lm.ring) {
+            // the ring may use all of the cache memory
+            moe_cache->reset();
+        } else {
+            lm.kept      = lm.stage;
+            lm.kept_ring = lm.ring_cache;
+            if (!keep || !lm.complete) {
+                lm_restore_cache();
+            }
+        }
         lm.stage_lent = false;
     }
+    lm.complete   = false;
     lm.ring_cache = false;
     if (lm.stage_fallback) {
         // the next batch tries the MoE cache memory again
@@ -2964,6 +3012,19 @@ void llama_context::lm_end() {
     lm.blocks.clear();
     lm.arenas.clear();
     lm.inputs.clear();
+}
+
+void llama_context::lm_restore_cache() {
+    if (!lm.kept) {
+        return;
+    }
+    lm.kept = nullptr;
+
+    // lm_end() has synchronized the graphs that read the staged experts
+    // the ring in the cache used two ranges at the start of its memory, the stage one
+    const int64_t t_start_us = ggml_time_us();
+    moe_cache->reset(lm.kept_ring ? 2*lm.stage_size : lm.stage_size);
+    LLAMA_LOG_INFO("%s: MoE cache restored after the layer-major prefill in %.1f ms\n", __func__, (ggml_time_us() - t_start_us)/1000.0);
 }
 
 void llama_context::lm_expand_inputs(llm_graph_result * res) {
@@ -3372,6 +3433,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    // before the kv cache grows: with its memory lent, the MoE cache may have to give up all the experts after the lent part
+    if (has_embd_row || has_state_row || !lm_fits(n_tokens_all)) {
+        lm_restore_cache();
+    }
+
     sched_reserve();
 
     bool did_optimize = false;
@@ -3487,6 +3553,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             return ret;
         }
     } else {
+        lm_restore_cache();
         lm_release_experts();
     }
 
@@ -3693,6 +3760,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    lm.complete = true;
 
     capture_end();
 
@@ -4168,6 +4237,9 @@ ggml_cgraph * llama_context::graph_reserve(
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
+
+    // the reserved graph must include the device lookup, which a lent cache does not build
+    lm_restore_cache();
 
     ggml_backend_sched_reset(sched.get());
 

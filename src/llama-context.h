@@ -348,6 +348,8 @@ private:
     static bool                  compute_vmm_map  (ggml_backend_buffer_t buf, size_t size, void * user_data);
 
     // layer-major prefill helpers, see decode()
+    // whether the batch qualifies by its size and the outputs asked for
+    bool lm_fits(uint32_t n_tokens_all) const;
     // whether the batch qualifies, allocating the carry and staging buffers on first use
     bool lm_prepare(uint32_t n_tokens_all);
     size_t lm_headroom(uint32_t n_tokens_all) const; // the device memory to keep free while the MoE cache memory is lent
@@ -372,6 +374,9 @@ private:
     void lm_stage_mtp(uint32_t n_tokens_all);
     // leave layer-major mode at the end of a batch
     void lm_end();
+    // restores the MoE cache if lm_end() left its memory lent for the next batch,
+    // called before anything but a layer-major batch uses the cache
+    void lm_restore_cache();
     // a layer range graph may not use every input, add the unused ones so that the scheduler assigns them a backend
     void lm_expand_inputs(llm_graph_result * res);
 
@@ -421,6 +426,11 @@ private:
         bool                    stage_lent = false; // stage is the MoE cache memory, reset by lm_end()
         int64_t                 t_watch_us = 0; // the last lm_watch_memory() check
         bool                    stage_fallback = false; // stage_buf was allocated because the MoE cache could not lend, freed by lm_end()
+        // the MoE cache memory still lent after a complete batch, for the next one: a long prompt takes several batches, and
+        // restoring the cache between them uploads experts that the next batch overwrites; see lm_restore_cache()
+        ggml_backend_buffer_t   kept = nullptr;
+        bool                    kept_ring = false; // the ring_cache of the batch that left it
+        bool                    complete = false;  // all ranges of the batch are computed, set by decode() for lm_end()
         ggml_context_ptr        stage_ctx; // the staged expert tensors of the current range
 
         std::unordered_map<const ggml_tensor *, ggml_tensor *> staged; // host experts -> staged copies
