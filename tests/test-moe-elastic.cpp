@@ -120,9 +120,35 @@ static void test_governor(testing & t) {
         g.reclaimed();
         t.assert_equal("shrinks", -262*MiB, g.update(1*tick, 250*MiB));
         t.assert_equal("grows at once", 1488*MiB, g.update(2*tick, 2000*MiB));
+    });
+
+    // measured at the first request after the start: the process took 280 MiB more after the first update
+    t.test("own allocations in steps", [&](testing & t) {
+        auto g = make();
         g.reclaimed();
-        g.update(3*tick, 512*MiB);
-        t.assert_true("only the next update is excused", g.update(4*tick, 0) < 0 && g.update(5*tick, 2000*MiB) == 0);
+        t.assert_equal("keeps",         int64_t(0), g.update(1*tick, 512*MiB));
+        t.assert_equal("shrinks",       -280*MiB,   g.update(2*tick, 232*MiB));
+        t.assert_equal("grows at once", 1488*MiB,   g.update(3*tick, 2000*MiB));
+    });
+
+    t.test("an idle time does not end the excuse", [&](testing & t) {
+        auto g = make();
+        g.update(tick, 512*MiB);
+        g.reclaimed();
+        const int64_t now = 3600*int64_t(1000000);
+        t.assert_equal("keeps",         int64_t(0), g.update(now, 512*MiB));
+        t.assert_equal("shrinks",       -280*MiB,   g.update(now + 1*tick, 232*MiB));
+        t.assert_equal("grows at once", 1488*MiB,   g.update(now + 2*tick, 2000*MiB));
+    });
+
+    t.test("the excuse ends after 3 seconds", [&](testing & t) {
+        auto g = make();
+        g.reclaimed();
+        for (int i = 1; i <= 6; ++i) {
+            g.update(i*tick, 512*MiB);
+        }
+        t.assert_equal("shrinks",       -512*MiB,   g.update(7*tick, 0));
+        t.assert_equal("does not grow", int64_t(0), g.update(8*tick, 2000*MiB));
     });
 }
 

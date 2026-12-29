@@ -67,27 +67,29 @@ size_t llama_moe_elastic_tail(size_t lo, size_t end, size_t gran, size_t bytes, 
 struct llama_moe_elastic_governor {
     static constexpr int64_t calm_us = 10000000;
     static constexpr int64_t gap_us  =  1000000; // the longest interval between two updates counted as calm: nothing is known about an idle time
+    static constexpr int64_t own_us  =  3000000; // the process may allocate more in steps after a reclaim, e.g. during its first request
 
     size_t margin     = 0;
     size_t hysteresis = 0;
 
     bool    held     = false; // another program took memory, the growth waits for a calm period
-    bool    own      = false; // the process itself allocated since the last update
+    int64_t own      = 0;     // the time left in which low free memory is due to the process itself, counted like the calm time
     int64_t t_last   = 0;
     int64_t calm     = -1;    // the calm time so far, -1 if the last update was not calm
     size_t  free_min = 0;     // the least free memory during it
 
-    // the cache gave memory to an allocation of this process: low free memory at the next update is not due to another program
+    // the cache gave memory to an allocation of this process: low free memory at the next update
+    // and for own_us of updates is not due to another program
     void reclaimed() {
-        own = true;
+        own = own_us;
     }
 
     // returns the bytes to add to the cache (< 0: to remove), 0 to keep it
     int64_t update(int64_t t_us, size_t free) {
         const int64_t dt = std::min(t_us - t_last, gap_us);
-        const bool was_own = own;
+        const bool was_own = own > 0;
         t_last = t_us;
-        own    = false;
+        own    = std::max<int64_t>(0, own - dt);
         if (free < margin/2) {
             held = held || !was_own;
             calm = -1;
