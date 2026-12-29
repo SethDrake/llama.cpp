@@ -2815,6 +2815,15 @@ static const int8_t keven_signs_q2xs[1024] = {
 #endif
 
 #if defined(__AVX2__)
+// Rows of an expert are read back to back, so the weights of the next rows are fetched ahead of the decode.
+// With several columns the decode is a smaller part of the time and only IQ3_S gains from it.
+// A prefetch past the end of the tensor is harmless.
+#define GGML_IQ_PREFETCH_BYTES 2048
+static GGML_X86_FORCE_INLINE void iq_prefetch_avx2(const void * block) {
+    _mm_prefetch((const char *) block + GGML_IQ_PREFETCH_BYTES,      _MM_HINT_T0);
+    _mm_prefetch((const char *) block + GGML_IQ_PREFETCH_BYTES + 64, _MM_HINT_T0);
+}
+
 // Four 64-bit table entries into one vector: movq + movhps pairs joined by a 128-bit insert are cheaper than
 // four vpinsrq-style set_epi64x lookups.
 static GGML_X86_FORCE_INLINE __m256i iq_gather4_u64_avx2(
@@ -2876,6 +2885,9 @@ static GGML_X86_FORCE_INLINE void iq2_xxs_q8_K_cols(
         accumf[c] = _mm256_setzero_ps();
     }
     for (int i = 0; i < nb; ++i) {
+        if (NC == 1) {
+            iq_prefetch_avx2(&x[i]);
+        }
         const float dx = GGML_CPU_FP16_TO_FP32(x[i].d);
         const uint16_t * GGML_RESTRICT q2 = x[i].qs;
         __m256i sumi1[4];
@@ -3060,6 +3072,9 @@ static GGML_X86_FORCE_INLINE void iq2_xs_q8_K_cols(
         accumf[c] = _mm256_setzero_ps();
     }
     for (int i = 0; i < nb; ++i) {
+        if (NC == 1) {
+            iq_prefetch_avx2(&x[i]);
+        }
         const float dx = GGML_CPU_FP16_TO_FP32(x[i].d);
         const uint16_t * GGML_RESTRICT q2 = x[i].qs;
 
@@ -3392,6 +3407,9 @@ static GGML_X86_FORCE_INLINE void iq2_s_q8_K_cols(
         accumf[c] = _mm256_setzero_ps();
     }
     for (int i = 0; i < nb; ++i) {
+        if (NC == 1) {
+            iq_prefetch_avx2(&x[i]);
+        }
         const float dx = GGML_CPU_FP16_TO_FP32(x[i].d);
         const uint8_t * GGML_RESTRICT qs = x[i].qs;
         const uint8_t * GGML_RESTRICT qh = x[i].qh;
@@ -3611,6 +3629,7 @@ static GGML_X86_FORCE_INLINE void iq3_xxs_q8_K_1col(
         const int nb, float * GGML_RESTRICT s, const block_iq3_xxs * GGML_RESTRICT x, const block_q8_K * GGML_RESTRICT y) {
     __m256 accumf = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
+        iq_prefetch_avx2(&x[i]);
         const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
         const uint8_t * GGML_RESTRICT q3 = x[i].qs;
         const uint8_t * GGML_RESTRICT gas = x[i].qs + QK_K/4;
@@ -3866,6 +3885,7 @@ void ggml_vec_dot_iq3_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     __m256 accumf = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
+        iq_prefetch_avx2(&x[i]);
         const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
         const uint8_t * GGML_RESTRICT qs = x[i].qs;
         const uint8_t * GGML_RESTRICT qh = x[i].qh;
@@ -4043,6 +4063,7 @@ static GGML_X86_FORCE_INLINE void iq3_s_q8_K_cols(
         accumf[c] = _mm256_setzero_ps();
     }
     for (int i = 0; i < nb; ++i) {
+        iq_prefetch_avx2(&x[i]);
         const float dx = GGML_CPU_FP16_TO_FP32(x[i].d);
         const uint8_t * GGML_RESTRICT qs = x[i].qs;
         const uint8_t * GGML_RESTRICT qh = x[i].qh;
