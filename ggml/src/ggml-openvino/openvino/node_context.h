@@ -84,10 +84,6 @@ public:
         return m_decoder->get_view_input_ov_shape(m_node_idx, m_input_names[index], view_index);
     }
 
-    ov::PartialShape get_view_input_src_ov_shape(size_t index, size_t view_index) const {
-        return m_decoder->get_view_input_src_ov_shape(m_node_idx, m_input_names[index], view_index);
-    }
-
     std::string get_view_input_name(size_t index, size_t view_index) const {
         return m_decoder->get_view_input_name(m_node_idx, m_input_names[index], view_index);
     }
@@ -109,6 +105,12 @@ public:
     std::string get_inplace_op_src() const { return m_decoder->get_inplace_op_src(m_node_idx); }
 
     ov::element::Type get_output_type() const { return m_decoder->get_output_type(m_node_idx); }
+
+    int get_input_ggml_type(size_t index) const {
+        return m_decoder->get_input_ggml_type(m_node_idx, m_input_names[index]);
+    }
+
+    int get_output_ggml_type() const { return m_decoder->get_output_ggml_type(m_node_idx); }
 
     std::vector<size_t> get_output_stride() const { return m_decoder->get_output_stride(m_node_idx); }
 
@@ -159,6 +161,8 @@ public:
 
     int get_op_case() const { return m_decoder->get_op_case(m_node_idx); }
 
+    int get_node_idx() const { return m_node_idx; }
+
     bool is_static() const { return m_decoder->is_static(); }
 
     bool is_stateful() const { return m_decoder->is_stateful(); }
@@ -168,6 +172,16 @@ public:
     int get_static_n_tokens() const { return m_decoder->get_static_n_tokens(); }
 
     int get_ssm_state_size() const { return m_decoder->get_ssm_state_size(); }
+
+    int get_ctx_size() const { return m_decoder->get_ctx_size(); }
+
+    std::optional<FlatKvNodeInfo> get_flat_kv_node_info(int input_idx = -1) const {
+        return m_decoder->get_flat_kv_node_info(m_node_idx, input_idx);
+    }
+
+    std::optional<FusedSdpaInfo> get_fused_sdpa_info() const {
+        return m_decoder->get_fused_sdpa_info(m_node_idx);
+    }
 
 private:
     std::shared_ptr<GgmlDecoder> m_decoder;

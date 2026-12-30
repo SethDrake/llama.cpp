@@ -406,8 +406,9 @@ extern "C" {
         ggml_backend_sched_eval_callback cb_eval;
         void * cb_eval_user_data;
 
-        enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
-        enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
+        enum ggml_type type_k;   // data type for K cache [EXPERIMENTAL]
+        enum ggml_type type_v;   // data type for V cache [EXPERIMENTAL]
+        enum ggml_type type_act; // data type for activations: GGML_TYPE_F32, or GGML_TYPE_BF16 where the model and the devices support it (else F32) [EXPERIMENTAL]
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
@@ -419,6 +420,11 @@ extern "C" {
         bool   moe_cache_device_lookup; // look up the MoE cache on the device for small ubatches, the experts are pinned in host memory (CUDA) [EXPERIMENTAL]
         bool   kv_elastic;              // the KV cache reserves its address range and maps device memory as the cells fill (CUDA) [EXPERIMENTAL]
         bool   moe_cache_elastic;       // the MoE cache follows the free device memory: grows into it, shrinks when it runs low (CUDA) [EXPERIMENTAL]
+        size_t moe_cache_host_size; // host RAM tier in bytes between the device cache and the model files, 0 = disabled [EXPERIMENTAL]
+
+        // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
+        // Linux and macOS only [EXPERIMENTAL]
+        const char * kv_offload_dir;
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
@@ -460,6 +466,12 @@ extern "C" {
         size_t size;
     };
 
+    struct llama_model_probe_data {
+        const char *   name;
+        enum ggml_type type;
+        double         dkl;
+    };
+
     // model quantization parameters
     typedef struct llama_model_quantize_params {
         int32_t nthread;                                            // number of threads to use for quantizing, if <=0 will use std::thread::hardware_concurrency()
@@ -486,6 +498,7 @@ extern "C" {
         const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
+        const struct llama_model_probe_data * dkl_probes;           // pointer to delta-KL
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {
@@ -611,8 +624,11 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+    // row width of the NextN/MTP hidden state, see llama_get_embeddings_nextn()
+    LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
@@ -973,7 +989,7 @@ extern "C" {
     // does not have to be split into two batches to checkpoint a state that cannot be rewound (e.g. a recurrent one).
     // pos_max has to be a position of the sequence in the batch.
     // The request covers one decode call and replaces the previous one, together with its captured state.
-    // Returns false if the flags are not supported (LLAMA_STATE_SEQ_FLAGS_ON_DEVICE).
+    // Returns false if the flags (LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) or the model are not supported.
     LLAMA_API bool llama_state_seq_capture_ext(
             struct llama_context * ctx,
                     llama_seq_id   seq_id,
@@ -1247,7 +1263,7 @@ extern "C" {
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
 
     // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
-    // [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
+    // [n_embd_nextn, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
     // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
     // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
     LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);
@@ -1371,6 +1387,7 @@ extern "C" {
     /// @param text The char pointer must be large enough to hold the resulting text.
     /// @return Returns the number of chars/bytes on success, no more than text_len_max.
     /// @return Returns a negative number on failure - the number of chars/bytes that would have been returned.
+    /// @return Returns INT32_MIN on overflow (e.g., detokenization result size exceeds int32_t limit)
     /// @param remove_special Allow to remove BOS and EOS tokens if model is configured to do so.
     /// @param unparse_special If true, special tokens are rendered in the output.
     LLAMA_API int32_t llama_detokenize(

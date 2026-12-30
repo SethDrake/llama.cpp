@@ -81,6 +81,14 @@ typedef ggml_backend_buffer_t (*ggml_gallocr_alloc_fn)(ggml_backend_buffer_type_
 typedef bool                  (*ggml_gallocr_map_fn)  (ggml_backend_buffer_t buffer, size_t size, void * user_data);
 GGML_API void ggml_gallocr_set_hooks(ggml_gallocr_t galloc, ggml_gallocr_alloc_fn alloc_fn, ggml_gallocr_map_fn map_fn, void * user_data);
 
+// create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
+// and are freed with the last of these allocators
+// graphs of allocators that share buffers must not be computed at the same time, the caller orders them
+GGML_API ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent);
+
+// false if not allocated yet, or if an allocator that uses the same buffers reallocated them (or reset them, when the reset frees tensor state) since
+GGML_API bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc);
+
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
 

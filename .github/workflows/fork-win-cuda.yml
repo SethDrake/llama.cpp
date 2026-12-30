@@ -38,7 +38,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: Install Ninja
         run: choco install ninja
@@ -50,7 +50,7 @@ jobs:
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
 
       - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
+        uses: ggml-org/ccache-action@v1.2.28
         with:
           key: fork-windows-2025-vs2026-x64-cpu
 
@@ -92,7 +92,7 @@ jobs:
         run: choco install ninja
 
       - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
+        uses: ggml-org/ccache-action@v1.2.28
         with:
           key: fork-windows-2022-x64-cuda-${{ matrix.cuda }}
 

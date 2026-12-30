@@ -2,6 +2,8 @@
 #include "../op_table.h"
 #include "../utils.h"
 
+#include "ggml-openvino/ggml-openvino-extra.h"
+
 #include <climits>
 #include <openvino/core/node.hpp>
 #include <openvino/core/node_output.hpp>
@@ -146,8 +148,16 @@ OutputVector translate_get_rows(const NodeContext & context) {
             // Work-around for a bug in ov cpu plugin for test-backend-ops
             data = std::make_shared<ov::op::v1::Reshape>(
                 data, get_dimensions(data.get_node_shared_ptr(), {2, 3}), false);
-            auto axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0});
-            res = std::make_shared<ov::op::v8::Gather>(data, indices, axis);
+            const auto & data_shape = data.get_partial_shape();
+            if (op_case == 1 && is_lean_state_decode(context) && data_shape.rank() == 2 && data_shape[0].is_static() &&
+                data_shape[0].get_length() == 1) {
+                // Recurrent state of a one-slot cache: the only row is the one to read, whatever the index
+                auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+                res = std::make_shared<ov::op::v0::Unsqueeze>(data, axis);
+            } else {
+                auto axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0});
+                res = std::make_shared<ov::op::v8::Gather>(data, indices, axis);
+            }
         } else {
             auto axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {1});
             const auto data_4d = data;
@@ -221,9 +231,8 @@ OutputVector translate_get_rows(const NodeContext & context) {
         auto axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {1});
         res = std::make_shared<ov::op::v8::Gather>(data, indices, axis, 1);
     } else {
-        // For a tied embedding the same weight also feeds the lm_head matmul. Gathering the
-        // dequantized table would give that dequantization chain a second consumer, forcing the
-        // full table to be materialized; gather the packed rows instead and dequantize those.
+        // For a tied embedding the same weight also feeds the lm_head matmul: gather the packed rows and dequantize those, so the dequantized table does not get a second consumer that forces it to be materialized in full.
+        // The same holds for a 2-bit u2 table, which the plugins do not gather correctly in compressed form.
         if (auto compressed = gather_compressed_rows(data, indices)) {
             res = compressed;
         } else {

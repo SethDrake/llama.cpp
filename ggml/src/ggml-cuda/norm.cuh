@@ -1,4 +1,22 @@
-#include "common.cuh"
+#pragma once
+
+#include "common-context.cuh"
+#include "common-math.cuh"
+#include "convert.cuh"
+
+// 4 consecutive values of x as float4, x + 4*i is aligned to 4 values
+template <typename T>
+static __device__ __forceinline__ float4 rms_norm_load4(const T * x, const int i) {
+    if constexpr (std::is_same_v<T, nv_bfloat16>) {
+        __align__(8) nv_bfloat162 v[2];
+        ggml_cuda_memcpy_1<sizeof(v)>(v, x + 4*i);
+        const float2 lo = ggml_cuda_cast<float2>(v[0]);
+        const float2 hi = ggml_cuda_cast<float2>(v[1]);
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+    } else {
+        return ((const float4 *) x)[i];
+    }
+}
 
 void ggml_cuda_op_norm(ggml_backend_cuda_context & ctx,
                        ggml_tensor *               dst,
@@ -11,7 +29,7 @@ void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor);
 
-// RMS_NORM + MUL that also writes the result as block_q8_1 rows for MMVQ (see rms_norm_f32 do_q8)
+// RMS_NORM + MUL that also writes the result as block_q8_1 rows for MMVQ (see rms_norm_convert_dst), the rows are not padded
 bool ggml_cuda_rms_norm_mul_q8_1_supported(const ggml_tensor * rms_norm, const ggml_tensor * mul_tensor);
 void ggml_cuda_op_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul_tensor, void * q8);
 
