@@ -1069,7 +1069,8 @@ void llama_context::sched_new(const sched_params & params) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
-    if (cparams.kv_elastic && !model.no_alloc()) {
+    // a child inherits the hooks of its parent, which owns the state of the shared elastic buffers
+    if (parent == nullptr && cparams.kv_elastic && !model.no_alloc()) {
         ggml_backend_sched_set_alloc_hooks(sched.get(), compute_vmm_alloc, compute_vmm_map, this);
     }
 
@@ -5001,6 +5002,11 @@ bool llama_context::compute_vmm_map(ggml_backend_buffer_t buf, size_t size, void
         it->second = shrinks;
         if (mapped > need) {
             f.unmap(buf, need, reserved - need);
+            // the graphs of the contexts that share the buffer may use the unmapped memory, they must be allocated again
+            lctx->gf_res_prev_active = nullptr;
+            for (llama_context * child : lctx->ctx_children) {
+                child->gf_res_prev_active = nullptr;
+            }
             lctx->cvmm_last_mapped = f.mapped(buf);
             LLAMA_LOG_INFO("%s: elastic compute buffer %.2f -> %.2f MiB mapped\n", __func__, mapped/1024.0/1024.0, f.mapped(buf)/1024.0/1024.0);
             return true;

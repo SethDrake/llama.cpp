@@ -1414,6 +1414,57 @@ static void test_sched_share_buffers_reset() {
     GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_b.get()));
 }
 
+// a child backs the memory of its graphs through the hooks of its parent, also when the parent has not backed that much yet
+struct test_map_hook {
+    int    n_calls = 0;
+    size_t size    = 0;
+    ggml_backend_buffer_t buffer = nullptr;
+};
+
+static bool test_map_hook_map(ggml_backend_buffer_t buffer, size_t size, void * user_data) {
+    test_map_hook * hook = (test_map_hook *) user_data;
+    hook->n_calls++;
+    hook->size   = size;
+    hook->buffer = buffer;
+    return true;
+}
+
+static void test_sched_share_buffers_map_hook() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+
+    test_map_hook hook;
+
+    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
+    ggml_backend_sched_set_alloc_hooks(sched_a.get(), nullptr, test_map_hook_map, &hook);
+    ggml_backend_sched_ptr sched_b = make_child_sched(sched_a.get(), backend_ptr, buft);
+
+    // the buffer is reserved for a large graph, the parent uses a small part of it
+    auto [ctx_r, graph_r, ctx_r_ptr] = make_context();
+    make_scale_graph(ctx_r, graph_r, 256);
+    GGML_ASSERT(ggml_backend_sched_reserve(sched_a.get(), graph_r));
+
+    auto [ctx_p, graph_p, ctx_p_ptr] = make_context();
+    make_scale_graph(ctx_p, graph_p, 16);
+    GGML_ASSERT(ggml_backend_sched_reserve(sched_a.get(), graph_p));
+
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    ggml_tensor * out_a = make_scale_graph(ctx_a, graph_a, 16);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
+    GGML_ASSERT(hook.n_calls == 1);
+    GGML_ASSERT(hook.buffer == out_a->buffer);
+    const size_t size_a = hook.size;
+
+    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+    ggml_tensor * out_b = make_scale_graph(ctx_b, graph_b, 128);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
+    GGML_ASSERT(hook.n_calls == 2);
+    GGML_ASSERT(hook.buffer == out_b->buffer);
+    GGML_ASSERT(hook.buffer == out_a->buffer);
+    GGML_ASSERT(hook.size > size_a);
+}
+
 static size_t test_alloc_limit = SIZE_MAX;
 
 static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer_limited(ggml_backend_buffer_type_t buft, size_t size) {
@@ -1475,6 +1526,7 @@ int main() {
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
+    run("test_sched_share_buffers_map_hook", test_sched_share_buffers_map_hook);
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
